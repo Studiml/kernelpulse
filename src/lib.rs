@@ -400,7 +400,7 @@ fn draw_live_chart(ui: &mut egui::Ui, title: &str, data: &VecDeque<f32>, min_y: 
                 egui::pos2(x, y)
             })
             .collect();
-        painter.add(egui::Shape::line(points, egui::Stroke::new(2.5, color)));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(2.5_f32, color)));
     });
 }
 
@@ -424,8 +424,12 @@ fn setup_mobile_amoled_theme(ctx: &egui::Context) {
 #[cfg(target_os = "android")]
 #[no_mangle]
 pub fn android_main(app: android_activity::AndroidApp) {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+
     let options = eframe::NativeOptions {
-        android_app: Some(app),
+        event_loop_builder: Some(Box::new(move |builder| {
+            builder.with_android_app(app);
+        })),
         ..Default::default()
     };
     let _ = eframe::run_native(
