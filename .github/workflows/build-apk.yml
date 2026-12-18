@@ -18,6 +18,9 @@ jobs:
         with:
           targets: aarch64-linux-android
 
+      - name: Cache dependensi Rust
+        uses: Swatinem/rust-cache@v2
+
       - name: Install cargo-apk
         run: cargo install cargo-apk --locked
 
@@ -30,7 +33,12 @@ jobs:
       - name: Buat Keystore Otomatis untuk Signing APK Release
         run: |
           if [ ! -f release.keystore ]; then
-            keytool -genkeypair -v               -keystore release.keystore               -alias kernelpulse               -keyalg RSA -keysize 2048 -validity 10000               -storepass kernelpulse -keypass kernelpulse               -dname "CN=KernelPulse, OU=Dev, O=KernelPulse, L=ID, S=ID, C=ID"
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -alias kernelpulse \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass kernelpulse -keypass kernelpulse \
+              -dname "CN=KernelPulse, OU=Dev, O=KernelPulse, L=ID, S=ID, C=ID"
           fi
 
       - name: Build APK Android (ARM64 Release Signed)
