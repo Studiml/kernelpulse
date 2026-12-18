@@ -1,0 +1,47 @@
+name: Build KernelPulse Rust APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout kode
+        uses: actions/checkout@v4
+
+      - name: Install Rust & Target Android ARM64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-apk
+        run: cargo install cargo-apk --locked
+
+      - name: Pastikan Android SDK Platform 34 & Build-Tools Tersedia
+        run: |
+          SDK_MANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+          yes | "$SDK_MANAGER" --licenses >/dev/null || true
+          yes | "$SDK_MANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Buat Keystore Otomatis untuk Signing APK Release
+        run: |
+          if [ ! -f release.keystore ]; then
+            keytool -genkeypair -v               -keystore release.keystore               -alias kernelpulse               -keyalg RSA -keysize 2048 -validity 10000               -storepass kernelpulse -keypass kernelpulse               -dname "CN=KernelPulse, OU=Dev, O=KernelPulse, L=ID, S=ID, C=ID"
+          fi
+
+      - name: Build APK Android (ARM64 Release Signed)
+        run: |
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_ROOT=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          cargo apk build --release
+
+      - name: Upload APK Siap Instal
+        uses: actions/upload-artifact@v4
+        with:
+          name: KernelPulse-Rust-APK
+          path: target/release/apk/*.apk
+          retention-days: 14

@@ -1,0 +1,36 @@
+[package]
+name = "kernelpulse"
+version = "1.0.0"
+edition = "2021"
+
+# Wajib "cdylib" agar Android bisa menjalankan kode Rust sebagai aplikasi native
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["android-native-activity", "glow", "default_fonts"] }
+egui = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+# Pengaturan APK untuk cargo-apk
+[package.metadata.android]
+package = "com.kernelpulse.rust"
+apk_name = "KernelPulseRust"
+build_targets = ["aarch64-linux-android"]
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "KernelPulse"
+
+# Keystore dibuat otomatis oleh GitHub Actions agar APK release bisa langsung diinstal
+[package.metadata.android.signing.release]
+path = "release.keystore"
+keystore_password = "kernelpulse"
