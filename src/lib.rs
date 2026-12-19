@@ -7,10 +7,12 @@ use egui::{Align2, Color32, FontId, Frame, Margin, Pos2, Rect, Rounding, Sense, 
 use kernel::{
     apply_zram_config, backup_boot_partition, flash_anykernel3, format_bytes, format_freq_khz,
     format_gpu_freq, load_profile_json, refresh_cluster_tunables, refresh_live, remove_boot_script,
-    save_boot_script, save_profile_json, scan_initial, DeviceSnapshot, KernelProfile,
+    save_boot_script, save_profile_json, scan_initial, DeviceSnapshot, KcalInfo, KernelProfile,
 };
 use shell::{FileEntry, RootShell};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 use ui::{
     apply_theme, card, draw_icon, material_switch, metric_bar, pill_button, section_header,
@@ -44,7 +46,7 @@ enum PickerTarget {
 struct PickerSheet {
     title: String,
     subtitle: String,
-    options: Vec<(String, String)>, // (display_label, raw_value)
+    options: Vec<(String, String)>,
     current_raw: String,
     target: PickerTarget,
 }
@@ -58,6 +60,7 @@ enum FilePickerMode {
 
 struct FilePickerState {
     open: bool,
+    loading: bool,
     mode: FilePickerMode,
     current_dir: String,
     entries: Vec<FileEntry>,
@@ -68,6 +71,7 @@ impl Default for FilePickerState {
     fn default() -> Self {
         Self {
             open: false,
+            loading: false,
             mode: FilePickerMode::FlashZip,
             current_dir: "/sdcard/Download".to_string(),
             entries: Vec::new(),
@@ -112,22 +116,676 @@ enum UiAction {
     RunFlashZip,
 }
 
+enum WorkerCmd {
+    Init,
+    RefreshLive {
+        include_tunables: bool,
+        notify_toast: bool,
+    },
+    ApplyPicker {
+        target: PickerTarget,
+        value: String,
+    },
+    ToggleCore {
+        id: usize,
+        online: bool,
+    },
+    ApplyTweak {
+        path: String,
+        value: String,
+        label: String,
+    },
+    ToggleFastCharge(bool),
+    ToggleCharging(bool),
+    ApplyZram {
+        size_mb: u64,
+        algo: String,
+    },
+    ApplyVmTweak {
+        path: String,
+        value: String,
+        label: String,
+    },
+    ApplyKcal(KcalInfo),
+    ToggleWakelock {
+        idx: usize,
+        block: bool,
+    },
+    SaveBootScript {
+        tweaks: BTreeMap<String, String>,
+        zram_cfg: Option<(u64, String)>,
+    },
+    RemoveBootScript,
+    ExportProfile(KernelProfile),
+    ImportProfile(String),
+    ListDir {
+        dir: String,
+        fallback: Option<String>,
+    },
+    RunBootBackup(String),
+    RunFlashZip(String),
+}
+
+enum WorkerEvt {
+    InitialReady(Box<DeviceSnapshot>),
+    LiveUpdate {
+        snap: Box<DeviceSnapshot>,
+        toast: Option<(String, bool)>,
+    },
+    DirListed {
+        dir: String,
+        entries: Vec<FileEntry>,
+        error: Option<String>,
+    },
+    OpFinished {
+        snap: Option<Box<DeviceSnapshot>>,
+        toast: Option<(String, bool)>,
+        applied_tweaks: Vec<(String, String)>,
+        zram_applied: Option<(u64, String)>,
+        clear_tunable_edits: bool,
+        flash_log: Option<String>,
+        sync_vm: bool,
+        sync_zram_targets: Option<(u64, String)>,
+    },
+}
+
+fn spawn_worker(ctx: egui::Context, cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvt>) {
+    thread::spawn(move || {
+        let mut shell: Option<RootShell> = None;
+        let mut snap = DeviceSnapshot::default();
+
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                WorkerCmd::Init => {
+                    let mut sh = RootShell::new();
+                    let mut initial = scan_initial(&mut sh);
+                    let _ = evt_tx.send(WorkerEvt::InitialReady(Box::new(initial.clone())));
+                    ctx.request_repaint();
+
+                    // Load governor tunables asynchronously after initial screen is already interactive
+                    refresh_cluster_tunables(&mut sh, &mut initial);
+                    let _ = evt_tx.send(WorkerEvt::LiveUpdate {
+                        snap: Box::new(initial.clone()),
+                        toast: None,
+                    });
+                    ctx.request_repaint();
+
+                    snap = initial;
+                    shell = Some(sh);
+                }
+                other => {
+                    let sh = shell.get_or_insert_with(RootShell::new);
+                    match other {
+                        WorkerCmd::Init => {}
+                        WorkerCmd::RefreshLive {
+                            include_tunables,
+                            notify_toast,
+                        } => {
+                            refresh_live(sh, &mut snap);
+                            if include_tunables {
+                                refresh_cluster_tunables(sh, &mut snap);
+                            }
+                            let _ = evt_tx.send(WorkerEvt::LiveUpdate {
+                                snap: Box::new(snap.clone()),
+                                toast: if notify_toast {
+                                    Some(("Data sensor diperbarui".to_string(), true))
+                                } else {
+                                    None
+                                },
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ApplyPicker { target, value } => {
+                            let mut applied = Vec::new();
+                            let mut clear_tun = false;
+                            let mut toast = None;
+                            let mut do_live = false;
+
+                            match target {
+                                PickerTarget::CpuMin(idx) => {
+                                    if let Some(p) = snap
+                                        .clusters
+                                        .get(idx)
+                                        .map(|c| format!("{}/scaling_min_freq", c.policy_path))
+                                    {
+                                        if sh.write_file(&p, &value) {
+                                            applied.push((p, value));
+                                            do_live = true;
+                                            toast = Some(("CPU Min diterapkan".to_string(), true));
+                                        } else {
+                                            toast = Some(("Gagal menulis CPU Min".to_string(), false));
+                                        }
+                                    }
+                                }
+                                PickerTarget::CpuMax(idx) => {
+                                    if let Some(p) = snap
+                                        .clusters
+                                        .get(idx)
+                                        .map(|c| format!("{}/scaling_max_freq", c.policy_path))
+                                    {
+                                        if sh.write_file(&p, &value) {
+                                            applied.push((p, value));
+                                            do_live = true;
+                                            toast = Some(("CPU Max diterapkan".to_string(), true));
+                                        } else {
+                                            toast = Some(("Gagal menulis CPU Max".to_string(), false));
+                                        }
+                                    }
+                                }
+                                PickerTarget::CpuGov(idx) => {
+                                    if let Some(p) = snap
+                                        .clusters
+                                        .get(idx)
+                                        .map(|c| format!("{}/scaling_governor", c.policy_path))
+                                    {
+                                        if sh.write_file(&p, &value) {
+                                            applied.push((p, value.clone()));
+                                            refresh_live(sh, &mut snap);
+                                            refresh_cluster_tunables(sh, &mut snap);
+                                            clear_tun = true;
+                                            toast = Some((format!("Governor: {}", value), true));
+                                        } else {
+                                            toast = Some(("Gagal mengubah governor".to_string(), false));
+                                        }
+                                    }
+                                }
+                                PickerTarget::GpuMin => {
+                                    let p = snap.gpu.min_path.clone();
+                                    if sh.write_file(&p, &value) {
+                                        applied.push((p, value));
+                                        do_live = true;
+                                        toast = Some(("GPU Min diterapkan".to_string(), true));
+                                    } else {
+                                        toast = Some(("Gagal menulis GPU Min".to_string(), false));
+                                    }
+                                }
+                                PickerTarget::GpuMax => {
+                                    let p = snap.gpu.max_path.clone();
+                                    if sh.write_file(&p, &value) {
+                                        applied.push((p, value));
+                                        do_live = true;
+                                        toast = Some(("GPU Max diterapkan".to_string(), true));
+                                    } else {
+                                        toast = Some(("Gagal menulis GPU Max".to_string(), false));
+                                    }
+                                }
+                                PickerTarget::GpuGov => {
+                                    let p = snap.gpu.gov_path.clone();
+                                    if sh.write_file(&p, &value) {
+                                        applied.push((p, value.clone()));
+                                        do_live = true;
+                                        toast = Some((format!("GPU Governor: {}", value), true));
+                                    } else {
+                                        toast = Some(("Gagal mengubah GPU Governor".to_string(), false));
+                                    }
+                                }
+                                PickerTarget::IoSched(idx) => {
+                                    let p_opt = snap.blocks.get(idx).map(|b| b.sched_path.clone());
+                                    if let Some(p) = p_opt {
+                                        if sh.write_file(&p, &value) {
+                                            if let Some(blk) = snap.blocks.get_mut(idx) {
+                                                blk.scheduler = value.clone();
+                                            }
+                                            applied.push((p, value.clone()));
+                                            toast = Some((format!("I/O Scheduler: {}", value), true));
+                                        } else {
+                                            toast = Some(("Gagal mengubah I/O Scheduler".to_string(), false));
+                                        }
+                                    }
+                                }
+                                PickerTarget::IoReadAhead(idx) => {
+                                    let p_opt = snap.blocks.get(idx).map(|b| b.ra_path.clone());
+                                    if let Some(p) = p_opt {
+                                        if sh.write_file(&p, &value) {
+                                            if let Some(blk) = snap.blocks.get_mut(idx) {
+                                                blk.read_ahead_kb = value.clone();
+                                            }
+                                            applied.push((p, value.clone()));
+                                            toast = Some((format!("Read-Ahead: {} KB", value), true));
+                                        } else {
+                                            toast = Some(("Gagal mengubah Read-Ahead".to_string(), false));
+                                        }
+                                    }
+                                }
+                                PickerTarget::ZramSize | PickerTarget::ZramAlgo => {}
+                            }
+
+                            if do_live {
+                                refresh_live(sh, &mut snap);
+                            }
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: clear_tun,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ToggleCore { id, online } => {
+                            let p = format!("/sys/devices/system/cpu/cpu{}/online", id);
+                            let v = if online { "1" } else { "0" };
+                            let mut applied = Vec::new();
+                            let toast = if sh.write_file(&p, v) {
+                                applied.push((p, v.to_string()));
+                                refresh_live(sh, &mut snap);
+                                Some((
+                                    format!("CPU {} {}", id, if online { "Online" } else { "Offline" }),
+                                    true,
+                                ))
+                            } else {
+                                Some((format!("CPU {} tidak dapat diubah", id), false))
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ApplyTweak { path, value, label } => {
+                            let mut applied = Vec::new();
+                            let toast = if sh.write_file(&path, &value) {
+                                applied.push((path, value.clone()));
+                                refresh_cluster_tunables(sh, &mut snap);
+                                Some((format!("{} = {}", label, value), true))
+                            } else {
+                                Some((format!("Gagal set {}", label), false))
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ToggleFastCharge(on) => {
+                            let mut applied = Vec::new();
+                            let toast = if let Some(p) = snap.battery.fast_charge_path.clone() {
+                                let v = if on { "1" } else { "0" };
+                                if sh.write_file(&p, v) {
+                                    applied.push((p, v.to_string()));
+                                    refresh_live(sh, &mut snap);
+                                    Some((
+                                        format!("USB Fast Charge {}", if on { "Aktif" } else { "Mati" }),
+                                        true,
+                                    ))
+                                } else {
+                                    Some(("Gagal mengubah Fast Charge".to_string(), false))
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ToggleCharging(enable) => {
+                            let toast = if let Some(p) = snap.battery.charge_ctrl_path.clone() {
+                                let v = if p.contains("input_suspend") {
+                                    if enable { "0" } else { "1" }
+                                } else if enable {
+                                    "1"
+                                } else {
+                                    "0"
+                                };
+                                if sh.write_file(&p, v) {
+                                    refresh_live(sh, &mut snap);
+                                    Some((
+                                        if enable {
+                                            "Pengisian daya dilanjutkan".to_string()
+                                        } else {
+                                            "Pengisian daya dijeda".to_string()
+                                        },
+                                        true,
+                                    ))
+                                } else {
+                                    Some(("Gagal mengubah kontrol pengisian".to_string(), false))
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ApplyZram { size_mb, algo } => {
+                            let (toast, zram_applied) = match apply_zram_config(sh, size_mb, &algo) {
+                                Ok(msg) => {
+                                    refresh_live(sh, &mut snap);
+                                    (Some((msg, true)), Some((size_mb, algo)))
+                                }
+                                Err(e) => (Some((e, false)), None),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ApplyVmTweak { path, value, label } => {
+                            let mut applied = Vec::new();
+                            let mut sync_vm = false;
+                            let toast = if sh.write_file(&path, &value) {
+                                applied.push((path, value.clone()));
+                                refresh_live(sh, &mut snap);
+                                sync_vm = true;
+                                Some((format!("{} = {}", label, value), true))
+                            } else {
+                                Some((format!("Gagal mengubah {}", label), false))
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ApplyKcal(k) => {
+                            let mut applied = Vec::new();
+                            let toast = if k.present {
+                                let rgb = format!("{} {} {}", k.r, k.g, k.b);
+                                let p_en = format!("{}/kcal_enable", k.base_path);
+                                let p_rgb = format!("{}/kcal", k.base_path);
+                                let p_sat = format!("{}/kcal_sat", k.base_path);
+                                let p_val = format!("{}/kcal_val", k.base_path);
+                                let p_cont = format!("{}/kcal_cont", k.base_path);
+                                let ok = sh.write_file(&p_en, "1") && sh.write_file(&p_rgb, &rgb);
+                                let _ = sh.write_file(&p_sat, &k.sat.to_string());
+                                let _ = sh.write_file(&p_val, &k.val.to_string());
+                                let _ = sh.write_file(&p_cont, &k.cont.to_string());
+                                if ok {
+                                    snap.kcal = k.clone();
+                                    applied.push((p_en, "1".to_string()));
+                                    applied.push((p_rgb, rgb));
+                                    applied.push((p_sat, k.sat.to_string()));
+                                    applied.push((p_val, k.val.to_string()));
+                                    applied.push((p_cont, k.cont.to_string()));
+                                    Some(("Kalibrasi KCAL diterapkan".to_string(), true))
+                                } else {
+                                    Some(("Gagal menerapkan KCAL".to_string(), false))
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: None,
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ToggleWakelock { idx, block } => {
+                            let mut applied = Vec::new();
+                            let info = snap
+                                .wakelocks
+                                .get(idx)
+                                .map(|wl| (wl.path.clone(), wl.name.clone()));
+                            let toast = if let Some((p, wl_name)) = info {
+                                let val = if block { "N" } else { "Y" };
+                                if sh.write_file(&p, val) {
+                                    if let Some(wl) = snap.wakelocks.get_mut(idx) {
+                                        wl.blocked = block;
+                                    }
+                                    applied.push((p, val.to_string()));
+                                    Some((
+                                        format!(
+                                            "{}: {}",
+                                            wl_name,
+                                            if block { "Diblokir" } else { "Normal" }
+                                        ),
+                                        true,
+                                    ))
+                                } else {
+                                    Some(("Gagal mengubah wakelock".to_string(), false))
+                                }
+                            } else {
+                                None
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::SaveBootScript { tweaks, zram_cfg } => {
+                            let toast = match save_boot_script(sh, &tweaks, zram_cfg) {
+                                Ok(msg) => {
+                                    snap.boot_script_active = true;
+                                    Some((msg, true))
+                                }
+                                Err(e) => Some((e, false)),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::RemoveBootScript => {
+                            let toast = match remove_boot_script(sh) {
+                                Ok(msg) => {
+                                    snap.boot_script_active = false;
+                                    Some((msg, true))
+                                }
+                                Err(e) => Some((e, false)),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ExportProfile(profile) => {
+                            let toast = match save_profile_json(sh, "/sdcard/KernelPulse", &profile) {
+                                Ok(msg) => Some((msg, true)),
+                                Err(e) => Some((e, false)),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: None,
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ImportProfile(path) => {
+                            let mut applied = Vec::new();
+                            let mut zram_applied = None;
+                            let mut sync_zram_targets = None;
+                            let mut sync_vm = false;
+                            let toast = match load_profile_json(sh, &path) {
+                                Ok(prof) => {
+                                    let mut ok_cnt = 0usize;
+                                    for (k, v) in &prof.tweaks {
+                                        if sh.write_file(k, v) {
+                                            applied.push((k.clone(), v.clone()));
+                                            ok_cnt += 1;
+                                        }
+                                    }
+                                    if let Some(mb) = prof.zram_size_mb {
+                                        let algo = prof.zram_algo.unwrap_or_else(|| "lz4".to_string());
+                                        let _ = apply_zram_config(sh, mb, &algo);
+                                        zram_applied = Some((mb, algo.clone()));
+                                        sync_zram_targets = Some((mb, algo));
+                                    }
+                                    refresh_live(sh, &mut snap);
+                                    refresh_cluster_tunables(sh, &mut snap);
+                                    sync_vm = true;
+                                    Some((
+                                        format!("Profil '{}' diterapkan ({} tweak)", prof.name, ok_cnt),
+                                        true,
+                                    ))
+                                }
+                                Err(e) => Some((e, false)),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: Some(Box::new(snap.clone())),
+                                toast,
+                                applied_tweaks: applied,
+                                zram_applied,
+                                clear_tunable_edits: true,
+                                flash_log: None,
+                                sync_vm,
+                                sync_zram_targets,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::ListDir { dir, fallback } => {
+                            let (final_dir, entries, error) = match sh.list_dir(&dir) {
+                                Ok(list) => (dir, list, None),
+                                Err(e) => {
+                                    if let Some(fb) = fallback {
+                                        match sh.list_dir(&fb) {
+                                            Ok(list) => (fb, list, None),
+                                            Err(e2) => (fb, Vec::new(), Some(e2)),
+                                        }
+                                    } else {
+                                        (dir, Vec::new(), Some(e))
+                                    }
+                                }
+                            };
+                            let _ = evt_tx.send(WorkerEvt::DirListed {
+                                dir: final_dir,
+                                entries,
+                                error,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::RunBootBackup(dir) => {
+                            let toast = match backup_boot_partition(sh, &dir) {
+                                Ok(msg) => Some((msg, true)),
+                                Err(e) => Some((e, false)),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: None,
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log: None,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                        WorkerCmd::RunFlashZip(zip_path) => {
+                            let (flash_log, toast) = match flash_anykernel3(sh, &zip_path) {
+                                Ok(log) => (
+                                    Some(log),
+                                    Some(("Flash selesai! Reboot jika diperlukan.".to_string(), true)),
+                                ),
+                                Err(err) => (
+                                    Some(err),
+                                    Some(("Flash gagal — cek log di bawah".to_string(), false)),
+                                ),
+                            };
+                            let _ = evt_tx.send(WorkerEvt::OpFinished {
+                                snap: None,
+                                toast,
+                                applied_tweaks: Vec::new(),
+                                zram_applied: None,
+                                clear_tunable_edits: false,
+                                flash_log,
+                                sync_vm: false,
+                                sync_zram_targets: None,
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub struct KernelPulseApp {
-    shell: RootShell,
+    cmd_tx: Sender<WorkerCmd>,
+    evt_rx: Receiver<WorkerEvt>,
+    loading: bool,
+    refresh_in_flight: bool,
+    busy_label: Option<String>,
+
     snap: DeviceSnapshot,
     tab: Tab,
     accent: AccentTheme,
-    last_refresh: Instant,
+    last_refresh_sent: Instant,
     auto_refresh: bool,
 
     cpu_hist: VecDeque<f32>,
     bat_ma_hist: VecDeque<f32>,
-    bat_temp_hist: VecDeque<f32>,
 
     picker: Option<PickerSheet>,
     file_picker: FilePickerState,
 
-    // Pending ZRAM configuration (separate from live readout!)
+    // Pending ZRAM configuration (separate from live readout)
     zram_target_mb: u64,
     zram_target_algo: String,
     zram_applied_cfg: Option<(u64, String)>,
@@ -153,56 +811,44 @@ pub struct KernelPulseApp {
 
 impl KernelPulseApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut shell = RootShell::new();
-        let snap = scan_initial(&mut shell);
-
         let accent = AccentTheme::Cyan;
         let pal = Palette::new(accent);
         apply_theme(&cc.egui_ctx, &pal);
 
-        let mut cpu_hist = VecDeque::with_capacity(32);
-        let mut bat_ma_hist = VecDeque::with_capacity(32);
-        let mut bat_temp_hist = VecDeque::with_capacity(32);
-        cpu_hist.push_back(snap.cpu_load_pct);
-        bat_ma_hist.push_back(snap.battery.current_ma.abs());
-        bat_temp_hist.push_back(snap.battery.temp_c);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
 
-        let zram_target_mb = if snap.zram.disksize_mb > 0 {
-            snap.zram.disksize_mb
-        } else {
-            2048
-        };
-        let zram_target_algo = if !snap.zram.algorithm.is_empty() {
-            snap.zram.algorithm.clone()
-        } else {
-            "lz4".to_string()
-        };
+        // Spawn dedicated background worker thread — UI thread NEVER blocks on `su`!
+        spawn_worker(cc.egui_ctx.clone(), cmd_rx, evt_tx);
+        let _ = cmd_tx.send(WorkerCmd::Init);
 
-        let vm_swappiness = snap.zram.swappiness.clone();
-        let vm_vfs = snap.zram.vfs_cache_pressure.clone();
-        let vm_dirty = snap.zram.dirty_ratio.clone();
-        let vm_dirty_bg = snap.zram.dirty_bg_ratio.clone();
+        let mut snap = DeviceSnapshot::default();
+        snap.system.device_model = "Memuat perangkat...".to_string();
+        snap.system.kernel_short = "Memindai kernel...".to_string();
 
         Self {
-            shell,
+            cmd_tx,
+            evt_rx,
+            loading: true,
+            refresh_in_flight: false,
+            busy_label: None,
             snap,
             tab: Tab::Dashboard,
             accent,
-            last_refresh: Instant::now(),
+            last_refresh_sent: Instant::now(),
             auto_refresh: true,
-            cpu_hist,
-            bat_ma_hist,
-            bat_temp_hist,
+            cpu_hist: VecDeque::with_capacity(32),
+            bat_ma_hist: VecDeque::with_capacity(32),
             picker: None,
             file_picker: FilePickerState::default(),
-            zram_target_mb,
-            zram_target_algo,
+            zram_target_mb: 2048,
+            zram_target_algo: "lz4".to_string(),
             zram_applied_cfg: None,
             tunable_edits: BTreeMap::new(),
-            vm_swappiness,
-            vm_vfs,
-            vm_dirty,
-            vm_dirty_bg,
+            vm_swappiness: String::new(),
+            vm_vfs: String::new(),
+            vm_dirty: String::new(),
+            vm_dirty_bg: String::new(),
             applied_tweaks: BTreeMap::new(),
             profile_name: "daily_balanced".to_string(),
             backup_dir: "/sdcard/KernelPulse".to_string(),
@@ -227,28 +873,96 @@ impl KernelPulseApp {
             self.bat_ma_hist.pop_front();
         }
         self.bat_ma_hist.push_back(self.snap.battery.current_ma.abs());
+    }
 
-        if self.bat_temp_hist.len() >= 30 {
-            self.bat_temp_hist.pop_front();
+    fn apply_snapshot_preserving_kcal(&mut self, incoming: DeviceSnapshot) {
+        let prev_kcal = self.snap.kcal.clone();
+        self.snap = incoming;
+        if prev_kcal.present {
+            self.snap.kcal = prev_kcal;
         }
-        self.bat_temp_hist.push_back(self.snap.battery.temp_c);
     }
 
-    fn do_refresh(&mut self) {
-        refresh_live(&mut self.shell, &mut self.snap);
-        self.push_history();
-        self.last_refresh = Instant::now();
-    }
+    fn drain_worker_events(&mut self) {
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match evt {
+                WorkerEvt::InitialReady(new_snap) => {
+                    self.snap = *new_snap;
+                    self.loading = false;
+                    self.refresh_in_flight = false;
+                    self.last_refresh_sent = Instant::now();
 
-    fn navigate_file_picker(&mut self, dir: String) {
-        match self.shell.list_dir(&dir) {
-            Ok(entries) => {
-                self.file_picker.current_dir = dir;
-                self.file_picker.entries = entries;
-                self.file_picker.error = None;
-            }
-            Err(e) => {
-                self.file_picker.error = Some(e);
+                    if self.snap.zram.disksize_mb > 0 {
+                        self.zram_target_mb = self.snap.zram.disksize_mb;
+                    }
+                    if !self.snap.zram.algorithm.is_empty() {
+                        self.zram_target_algo = self.snap.zram.algorithm.clone();
+                    }
+                    self.vm_swappiness = self.snap.zram.swappiness.clone();
+                    self.vm_vfs = self.snap.zram.vfs_cache_pressure.clone();
+                    self.vm_dirty = self.snap.zram.dirty_ratio.clone();
+                    self.vm_dirty_bg = self.snap.zram.dirty_bg_ratio.clone();
+                    self.push_history();
+                }
+                WorkerEvt::LiveUpdate { snap, toast } => {
+                    self.apply_snapshot_preserving_kcal(*snap);
+                    self.refresh_in_flight = false;
+                    self.push_history();
+                    if let Some((msg, ok)) = toast {
+                        self.show_toast(msg, ok);
+                    }
+                }
+                WorkerEvt::DirListed {
+                    dir,
+                    entries,
+                    error,
+                } => {
+                    self.file_picker.loading = false;
+                    self.file_picker.current_dir = dir;
+                    self.file_picker.entries = entries;
+                    self.file_picker.error = error;
+                }
+                WorkerEvt::OpFinished {
+                    snap,
+                    toast,
+                    applied_tweaks,
+                    zram_applied,
+                    clear_tunable_edits,
+                    flash_log,
+                    sync_vm,
+                    sync_zram_targets,
+                } => {
+                    self.busy_label = None;
+                    if let Some(s) = snap {
+                        self.apply_snapshot_preserving_kcal(*s);
+                        self.push_history();
+                    }
+                    for (k, v) in applied_tweaks {
+                        self.applied_tweaks.insert(k, v);
+                    }
+                    if let Some(cfg) = zram_applied {
+                        self.zram_applied_cfg = Some(cfg);
+                    }
+                    if let Some((mb, algo)) = sync_zram_targets {
+                        self.zram_target_mb = mb;
+                        self.zram_target_algo = algo;
+                    }
+                    if clear_tunable_edits {
+                        self.tunable_edits.clear();
+                    }
+                    if sync_vm {
+                        self.vm_swappiness = self.snap.zram.swappiness.clone();
+                        self.vm_vfs = self.snap.zram.vfs_cache_pressure.clone();
+                        self.vm_dirty = self.snap.zram.dirty_ratio.clone();
+                        self.vm_dirty_bg = self.snap.zram.dirty_bg_ratio.clone();
+                    }
+                    if let Some(log) = flash_log {
+                        self.flash_log = log;
+                    }
+                    if let Some((msg, ok)) = toast {
+                        self.show_toast(msg, ok);
+                    }
+                }
             }
         }
     }
@@ -257,9 +971,14 @@ impl KernelPulseApp {
         for act in actions {
             match act {
                 UiAction::RefreshNow => {
-                    self.do_refresh();
-                    refresh_cluster_tunables(&mut self.shell, &mut self.snap);
-                    self.show_toast("Data sensor diperbarui", true);
+                    if !self.refresh_in_flight && self.busy_label.is_none() {
+                        self.refresh_in_flight = true;
+                        self.last_refresh_sent = Instant::now();
+                        let _ = self.cmd_tx.send(WorkerCmd::RefreshLive {
+                            include_tunables: true,
+                            notify_toast: true,
+                        });
+                    }
                 }
                 UiAction::CycleAccent => {
                     self.accent = self.accent.next();
@@ -273,74 +992,6 @@ impl KernelPulseApp {
                 UiAction::ApplyPicker { target, value } => {
                     self.picker = None;
                     match target {
-                        PickerTarget::CpuMin(idx) => {
-                            if let Some(c) = self.snap.clusters.get(idx) {
-                                let p = format!("{}/scaling_min_freq", c.policy_path);
-                                if self.shell.write_file(&p, &value) {
-                                    self.applied_tweaks.insert(p, value.clone());
-                                    self.do_refresh();
-                                    self.show_toast("CPU Min diterapkan", true);
-                                } else {
-                                    self.show_toast("Gagal menulis CPU Min", false);
-                                }
-                            }
-                        }
-                        PickerTarget::CpuMax(idx) => {
-                            if let Some(c) = self.snap.clusters.get(idx) {
-                                let p = format!("{}/scaling_max_freq", c.policy_path);
-                                if self.shell.write_file(&p, &value) {
-                                    self.applied_tweaks.insert(p, value.clone());
-                                    self.do_refresh();
-                                    self.show_toast("CPU Max diterapkan", true);
-                                } else {
-                                    self.show_toast("Gagal menulis CPU Max", false);
-                                }
-                            }
-                        }
-                        PickerTarget::CpuGov(idx) => {
-                            if let Some(c) = self.snap.clusters.get(idx) {
-                                let p = format!("{}/scaling_governor", c.policy_path);
-                                if self.shell.write_file(&p, &value) {
-                                    self.applied_tweaks.insert(p, value.clone());
-                                    self.do_refresh();
-                                    refresh_cluster_tunables(&mut self.shell, &mut self.snap);
-                                    self.tunable_edits.clear();
-                                    self.show_toast(format!("Governor: {}", value), true);
-                                } else {
-                                    self.show_toast("Gagal mengubah governor", false);
-                                }
-                            }
-                        }
-                        PickerTarget::GpuMin => {
-                            let p = self.snap.gpu.min_path.clone();
-                            if self.shell.write_file(&p, &value) {
-                                self.applied_tweaks.insert(p, value);
-                                self.do_refresh();
-                                self.show_toast("GPU Min diterapkan", true);
-                            } else {
-                                self.show_toast("Gagal menulis GPU Min", false);
-                            }
-                        }
-                        PickerTarget::GpuMax => {
-                            let p = self.snap.gpu.max_path.clone();
-                            if self.shell.write_file(&p, &value) {
-                                self.applied_tweaks.insert(p, value);
-                                self.do_refresh();
-                                self.show_toast("GPU Max diterapkan", true);
-                            } else {
-                                self.show_toast("Gagal menulis GPU Max", false);
-                            }
-                        }
-                        PickerTarget::GpuGov => {
-                            let p = self.snap.gpu.gov_path.clone();
-                            if self.shell.write_file(&p, &value) {
-                                self.applied_tweaks.insert(p, value.clone());
-                                self.do_refresh();
-                                self.show_toast(format!("GPU Governor: {}", value), true);
-                            } else {
-                                self.show_toast("Gagal mengubah GPU Governor", false);
-                            }
-                        }
                         PickerTarget::ZramSize => {
                             if let Ok(mb) = value.parse::<u64>() {
                                 self.zram_target_mb = mb;
@@ -349,139 +1000,42 @@ impl KernelPulseApp {
                         PickerTarget::ZramAlgo => {
                             self.zram_target_algo = value;
                         }
-                        PickerTarget::IoSched(idx) => {
-                            if let Some(blk) = self.snap.blocks.get_mut(idx) {
-                                let p = blk.sched_path.clone();
-                                if self.shell.write_file(&p, &value) {
-                                    blk.scheduler = value.clone();
-                                    self.applied_tweaks.insert(p, value.clone());
-                                    self.show_toast(format!("I/O Scheduler: {}", value), true);
-                                } else {
-                                    self.show_toast("Gagal mengubah I/O Scheduler", false);
-                                }
-                            }
-                        }
-                        PickerTarget::IoReadAhead(idx) => {
-                            if let Some(blk) = self.snap.blocks.get_mut(idx) {
-                                let p = blk.ra_path.clone();
-                                if self.shell.write_file(&p, &value) {
-                                    blk.read_ahead_kb = value.clone();
-                                    self.applied_tweaks.insert(p, value.clone());
-                                    self.show_toast(format!("Read-Ahead: {} KB", value), true);
-                                } else {
-                                    self.show_toast("Gagal mengubah Read-Ahead", false);
-                                }
-                            }
+                        other => {
+                            let _ = self.cmd_tx.send(WorkerCmd::ApplyPicker {
+                                target: other,
+                                value,
+                            });
                         }
                     }
                 }
                 UiAction::ToggleCore(id, online) => {
-                    let p = format!("/sys/devices/system/cpu/cpu{}/online", id);
-                    let v = if online { "1" } else { "0" };
-                    if self.shell.write_file(&p, v) {
-                        self.applied_tweaks.insert(p, v.to_string());
-                        self.do_refresh();
-                        self.show_toast(
-                            format!("CPU {} {}", id, if online { "Online" } else { "Offline" }),
-                            true,
-                        );
-                    } else {
-                        self.show_toast(format!("CPU {} tidak dapat diubah", id), false);
-                    }
+                    let _ = self.cmd_tx.send(WorkerCmd::ToggleCore { id, online });
                 }
                 UiAction::ApplyTweak { path, value, label } => {
-                    if self.shell.write_file(&path, &value) {
-                        self.applied_tweaks.insert(path, value.clone());
-                        refresh_cluster_tunables(&mut self.shell, &mut self.snap);
-                        self.show_toast(format!("{} = {}", label, value), true);
-                    } else {
-                        self.show_toast(format!("Gagal set {}", label), false);
-                    }
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCmd::ApplyTweak { path, value, label });
                 }
                 UiAction::ToggleFastCharge(on) => {
-                    if let Some(p) = self.snap.battery.fast_charge_path.clone() {
-                        let v = if on { "1" } else { "0" };
-                        if self.shell.write_file(&p, v) {
-                            self.applied_tweaks.insert(p, v.to_string());
-                            self.do_refresh();
-                            self.show_toast(
-                                format!("USB Fast Charge {}", if on { "Aktif" } else { "Mati" }),
-                                true,
-                            );
-                        } else {
-                            self.show_toast("Gagal mengubah Fast Charge", false);
-                        }
-                    }
+                    let _ = self.cmd_tx.send(WorkerCmd::ToggleFastCharge(on));
                 }
                 UiAction::ToggleCharging(enable) => {
-                    if let Some(p) = self.snap.battery.charge_ctrl_path.clone() {
-                        let v = if p.contains("input_suspend") {
-                            if enable { "0" } else { "1" }
-                        } else if enable {
-                            "1"
-                        } else {
-                            "0"
-                        };
-                        if self.shell.write_file(&p, v) {
-                            self.do_refresh();
-                            self.show_toast(
-                                if enable {
-                                    "Pengisian daya dilanjutkan"
-                                } else {
-                                    "Pengisian daya dijeda"
-                                },
-                                true,
-                            );
-                        } else {
-                            self.show_toast("Gagal mengubah kontrol pengisian", false);
-                        }
-                    }
+                    let _ = self.cmd_tx.send(WorkerCmd::ToggleCharging(enable));
                 }
                 UiAction::ApplyZramNow => {
-                    match apply_zram_config(&mut self.shell, self.zram_target_mb, &self.zram_target_algo) {
-                        Ok(msg) => {
-                            self.zram_applied_cfg =
-                                Some((self.zram_target_mb, self.zram_target_algo.clone()));
-                            self.do_refresh();
-                            self.show_toast(msg, true);
-                        }
-                        Err(e) => self.show_toast(e, false),
-                    }
+                    self.busy_label = Some("Menerapkan konfigurasi ZRAM...".to_string());
+                    let _ = self.cmd_tx.send(WorkerCmd::ApplyZram {
+                        size_mb: self.zram_target_mb,
+                        algo: self.zram_target_algo.clone(),
+                    });
                 }
                 UiAction::ApplyVmTweak { path, value, label } => {
-                    if self.shell.write_file(&path, &value) {
-                        self.applied_tweaks.insert(path, value.clone());
-                        self.do_refresh();
-                        self.show_toast(format!("{} = {}", label, value), true);
-                    } else {
-                        self.show_toast(format!("Gagal mengubah {}", label), false);
-                    }
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCmd::ApplyVmTweak { path, value, label });
                 }
                 UiAction::ApplyKcal => {
-                    let k = self.snap.kcal.clone();
-                    if k.present {
-                        let rgb = format!("{} {} {}", k.r, k.g, k.b);
-                        let p_en = format!("{}/kcal_enable", k.base_path);
-                        let p_rgb = format!("{}/kcal", k.base_path);
-                        let p_sat = format!("{}/kcal_sat", k.base_path);
-                        let p_val = format!("{}/kcal_val", k.base_path);
-                        let p_cont = format!("{}/kcal_cont", k.base_path);
-                        let ok = self.shell.write_file(&p_en, "1")
-                            && self.shell.write_file(&p_rgb, &rgb);
-                        let _ = self.shell.write_file(&p_sat, &k.sat.to_string());
-                        let _ = self.shell.write_file(&p_val, &k.val.to_string());
-                        let _ = self.shell.write_file(&p_cont, &k.cont.to_string());
-                        if ok {
-                            self.applied_tweaks.insert(p_en, "1".to_string());
-                            self.applied_tweaks.insert(p_rgb, rgb);
-                            self.applied_tweaks.insert(p_sat, k.sat.to_string());
-                            self.applied_tweaks.insert(p_val, k.val.to_string());
-                            self.applied_tweaks.insert(p_cont, k.cont.to_string());
-                            self.show_toast("Kalibrasi KCAL diterapkan", true);
-                        } else {
-                            self.show_toast("Gagal menerapkan KCAL", false);
-                        }
-                    }
+                    let _ = self.cmd_tx.send(WorkerCmd::ApplyKcal(self.snap.kcal.clone()));
                 }
                 UiAction::ResetKcal => {
                     self.snap.kcal.r = 256;
@@ -490,54 +1044,22 @@ impl KernelPulseApp {
                     self.snap.kcal.sat = 255;
                     self.snap.kcal.val = 255;
                     self.snap.kcal.cont = 255;
-                    self.handle_actions(ctx, vec![UiAction::ApplyKcal]);
+                    let _ = self.cmd_tx.send(WorkerCmd::ApplyKcal(self.snap.kcal.clone()));
                 }
                 UiAction::ToggleWakelock(idx, block) => {
-                    let info = self
-                        .snap
-                        .wakelocks
-                        .get(idx)
-                        .map(|wl| (wl.path.clone(), wl.name.clone()));
-                    if let Some((p, wl_name)) = info {
-                        let val = if block { "N" } else { "Y" };
-                        if self.shell.write_file(&p, val) {
-                            if let Some(wl) = self.snap.wakelocks.get_mut(idx) {
-                                wl.blocked = block;
-                            }
-                            self.applied_tweaks.insert(p, val.to_string());
-                            self.show_toast(
-                                format!(
-                                    "{}: {}",
-                                    wl_name,
-                                    if block { "Diblokir" } else { "Normal" }
-                                ),
-                                true,
-                            );
-                        } else {
-                            self.show_toast("Gagal mengubah wakelock", false);
-                        }
-                    }
+                    let _ = self.cmd_tx.send(WorkerCmd::ToggleWakelock { idx, block });
                 }
                 UiAction::SaveBootScript => {
-                    match save_boot_script(
-                        &mut self.shell,
-                        &self.applied_tweaks,
-                        self.zram_applied_cfg.clone(),
-                    ) {
-                        Ok(msg) => {
-                            self.snap.boot_script_active = true;
-                            self.show_toast(msg, true);
-                        }
-                        Err(e) => self.show_toast(e, false),
-                    }
+                    self.busy_label = Some("Menyimpan script Apply on Boot...".to_string());
+                    let _ = self.cmd_tx.send(WorkerCmd::SaveBootScript {
+                        tweaks: self.applied_tweaks.clone(),
+                        zram_cfg: self.zram_applied_cfg.clone(),
+                    });
                 }
-                UiAction::RemoveBootScript => match remove_boot_script(&mut self.shell) {
-                    Ok(msg) => {
-                        self.snap.boot_script_active = false;
-                        self.show_toast(msg, true);
-                    }
-                    Err(e) => self.show_toast(e, false),
-                },
+                UiAction::RemoveBootScript => {
+                    self.busy_label = Some("Menghapus script boot...".to_string());
+                    let _ = self.cmd_tx.send(WorkerCmd::RemoveBootScript);
+                }
                 UiAction::ExportProfile => {
                     let profile = KernelProfile {
                         name: self.profile_name.clone(),
@@ -546,33 +1068,33 @@ impl KernelPulseApp {
                         zram_size_mb: self.zram_applied_cfg.as_ref().map(|(mb, _)| *mb),
                         zram_algo: self.zram_applied_cfg.as_ref().map(|(_, a)| a.clone()),
                     };
-                    match save_profile_json(&mut self.shell, "/sdcard/KernelPulse", &profile) {
-                        Ok(msg) => self.show_toast(msg, true),
-                        Err(e) => self.show_toast(e, false),
-                    }
+                    self.busy_label = Some("Menyimpan profil JSON...".to_string());
+                    let _ = self.cmd_tx.send(WorkerCmd::ExportProfile(profile));
                 }
                 UiAction::OpenFilePicker(mode) => {
                     self.file_picker.open = true;
+                    self.file_picker.loading = true;
                     self.file_picker.mode = mode;
+                    self.file_picker.entries.clear();
+                    self.file_picker.error = None;
                     let start = match mode {
                         FilePickerMode::FlashZip => "/sdcard/Download".to_string(),
                         FilePickerMode::ImportProfile => "/sdcard/KernelPulse".to_string(),
                         FilePickerMode::BackupDir => "/sdcard".to_string(),
                     };
-                    let check = self.shell.list_dir(&start);
-                    match check {
-                        Ok(entries) => {
-                            self.file_picker.current_dir = start;
-                            self.file_picker.entries = entries;
-                            self.file_picker.error = None;
-                        }
-                        Err(_) => {
-                            self.navigate_file_picker("/sdcard".to_string());
-                        }
-                    }
+                    self.file_picker.current_dir = start.clone();
+                    let _ = self.cmd_tx.send(WorkerCmd::ListDir {
+                        dir: start,
+                        fallback: Some("/sdcard".to_string()),
+                    });
                 }
                 UiAction::FilePickerNavigate(dir) => {
-                    self.navigate_file_picker(dir);
+                    self.file_picker.loading = true;
+                    self.file_picker.error = None;
+                    let _ = self.cmd_tx.send(WorkerCmd::ListDir {
+                        dir,
+                        fallback: None,
+                    });
                 }
                 UiAction::FilePickerSelectFile(path) => {
                     let mode = self.file_picker.mode;
@@ -583,30 +1105,10 @@ impl KernelPulseApp {
                             self.confirm_flash = false;
                             self.show_toast("ZIP dipilih. Tekan Flash untuk memulai.", true);
                         }
-                        FilePickerMode::ImportProfile => match load_profile_json(&mut self.shell, &path) {
-                            Ok(prof) => {
-                                let mut ok_cnt = 0usize;
-                                for (k, v) in &prof.tweaks {
-                                    if self.shell.write_file(k, v) {
-                                        self.applied_tweaks.insert(k.clone(), v.clone());
-                                        ok_cnt += 1;
-                                    }
-                                }
-                                if let Some(mb) = prof.zram_size_mb {
-                                    let algo = prof.zram_algo.unwrap_or_else(|| "lz4".to_string());
-                                    let _ = apply_zram_config(&mut self.shell, mb, &algo);
-                                    self.zram_target_mb = mb;
-                                    self.zram_target_algo = algo.clone();
-                                    self.zram_applied_cfg = Some((mb, algo));
-                                }
-                                self.do_refresh();
-                                self.show_toast(
-                                    format!("Profil '{}' diterapkan ({} tweak)", prof.name, ok_cnt),
-                                    true,
-                                );
-                            }
-                            Err(e) => self.show_toast(e, false),
-                        },
+                        FilePickerMode::ImportProfile => {
+                            self.busy_label = Some("Menerapkan profil JSON...".to_string());
+                            let _ = self.cmd_tx.send(WorkerCmd::ImportProfile(path));
+                        }
                         FilePickerMode::BackupDir => {}
                     }
                 }
@@ -616,26 +1118,20 @@ impl KernelPulseApp {
                     self.show_toast(format!("Folder backup: {}", self.backup_dir), true);
                 }
                 UiAction::RunBootBackup => {
-                    match backup_boot_partition(&mut self.shell, &self.backup_dir) {
-                        Ok(msg) => self.show_toast(msg, true),
-                        Err(e) => self.show_toast(e, false),
-                    }
+                    self.busy_label = Some("Membackup partisi boot...".to_string());
+                    let _ = self
+                        .cmd_tx
+                        .send(WorkerCmd::RunBootBackup(self.backup_dir.clone()));
                 }
                 UiAction::RunFlashZip => {
                     if self.selected_zip.is_empty() {
                         self.show_toast("Pilih file ZIP AnyKernel3 terlebih dahulu", false);
                     } else {
                         self.confirm_flash = false;
-                        match flash_anykernel3(&mut self.shell, &self.selected_zip) {
-                            Ok(log) => {
-                                self.flash_log = log;
-                                self.show_toast("Flash selesai! Reboot jika diperlukan.", true);
-                            }
-                            Err(err) => {
-                                self.flash_log = err;
-                                self.show_toast("Flash gagal — cek log di bawah", false);
-                            }
-                        }
+                        self.busy_label = Some("Flashing paket AnyKernel3...".to_string());
+                        let _ = self
+                            .cmd_tx
+                            .send(WorkerCmd::RunFlashZip(self.selected_zip.clone()));
                     }
                 }
             }
@@ -658,10 +1154,10 @@ impl KernelPulseApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Left title + short kernel info
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 4.5, pal.accent);
                             ui.label(
                                 egui::RichText::new("KernelPulse")
@@ -681,34 +1177,46 @@ impl KernelPulseApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Refresh button
-                        let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                        let (r_rect, r_resp) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
                         ui.painter()
                             .rect_filled(r_rect, Rounding::same(10.0), pal.surface_hi);
-                        draw_icon(ui.painter(), r_rect.center(), 17.0, IconKind::Refresh, pal.text);
+                        draw_icon(
+                            ui.painter(),
+                            r_rect.center(),
+                            17.0,
+                            IconKind::Refresh,
+                            if self.refresh_in_flight {
+                                pal.accent
+                            } else {
+                                pal.text
+                            },
+                        );
                         if r_resp.clicked() {
                             actions.push(UiAction::RefreshNow);
                         }
 
-                        // Accent theme button
-                        let (p_rect, p_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                        let (p_rect, p_resp) =
+                            ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
                         ui.painter()
                             .rect_filled(p_rect, Rounding::same(10.0), pal.surface_hi);
-                        draw_icon(ui.painter(), p_rect.center(), 16.0, IconKind::Palette, pal.accent);
+                        draw_icon(
+                            ui.painter(),
+                            p_rect.center(),
+                            16.0,
+                            IconKind::Palette,
+                            pal.accent,
+                        );
                         if p_resp.clicked() {
                             actions.push(UiAction::CycleAccent);
                         }
 
-                        // Root badge
-                        let badge_col = if self.snap.system.is_rooted {
-                            pal.ok
+                        let (badge_col, badge_txt) = if self.loading {
+                            (pal.accent, "SYNC")
+                        } else if self.snap.system.is_rooted {
+                            (pal.ok, "ROOT")
                         } else {
-                            pal.warn
-                        };
-                        let badge_txt = if self.snap.system.is_rooted {
-                            "ROOT"
-                        } else {
-                            "READ-ONLY"
+                            (pal.warn, "READ-ONLY")
                         };
                         Frame::none()
                             .fill(badge_col.gamma_multiply(0.16))
@@ -755,7 +1263,8 @@ impl KernelPulseApp {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (t, icon, label) in items {
                         let active = self.tab == t;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(tab_w, 46.0), Sense::click());
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(tab_w, 46.0), Sense::click());
                         let col = if active { pal.accent } else { pal.text_dim };
 
                         if active {
@@ -792,7 +1301,22 @@ impl KernelPulseApp {
     }
 
     fn render_dashboard(&self, ui: &mut egui::Ui, pal: &Palette) {
-        // 1. Hero KPI Grid (CPU Load, Battery, Temp)
+        if self.loading {
+            card(ui, pal, |ui| {
+                section_header(ui, IconKind::Bolt, "Menyiapkan Sensor Kernel...", pal);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Meminta izin root & membaca node sysfs di background thread.",
+                    )
+                    .size(12.5)
+                    .color(pal.text_dim),
+                );
+            });
+            return;
+        }
+
+        // 1. Hero KPI Grid
         ui.columns(3, |cols| {
             stat_box(
                 &mut cols[0],
@@ -847,11 +1371,7 @@ impl KernelPulseApp {
             for cl in &self.snap.clusters {
                 let top = cl.avail_freqs.last().copied().unwrap_or(cl.max_freq).max(1);
                 let frac = cl.cur_freq as f32 / top as f32;
-                let right = format!(
-                    "{} · {}",
-                    format_freq_khz(cl.cur_freq),
-                    cl.governor
-                );
+                let right = format!("{} · {}", format_freq_khz(cl.cur_freq), cl.governor);
                 metric_bar(ui, &cl.label, &right, frac, pal.accent, pal);
                 ui.add_space(4.0);
             }
@@ -891,10 +1411,7 @@ impl KernelPulseApp {
                     0.0
                 };
                 let status_txt = if z.is_active && z.disksize_mb > 0 {
-                    format!(
-                        "{:.0} / {} MB ({})",
-                        z_used, z.disksize_mb, z.algorithm
-                    )
+                    format!("{:.0} / {} MB ({})", z_used, z.disksize_mb, z.algorithm)
                 } else {
                     "Nonaktif (0 MB)".to_string()
                 };
@@ -983,7 +1500,6 @@ impl KernelPulseApp {
     }
 
     fn render_cpu(&mut self, ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<UiAction>) {
-        // Core Online/Offline grid
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Cpu, "Status Core CPU", pal);
             ui.add_space(6.0);
@@ -1016,7 +1532,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // Per-cluster FKM controls
         for idx in 0..self.snap.clusters.len() {
             let cl = self.snap.clusters[idx].clone();
             card(ui, pal, |ui| {
@@ -1100,7 +1615,6 @@ impl KernelPulseApp {
                     }));
                 }
 
-                // Collapsible Governor Tunables
                 if !cl.tunables.is_empty() {
                     ui.add_space(6.0);
                     egui::CollapsingHeader::new(
@@ -1137,7 +1651,6 @@ impl KernelPulseApp {
     }
 
     fn render_gpu_battery(&self, ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<UiAction>) {
-        // 1. GPU Card
         card(ui, pal, |ui| {
             let gpu_title = if self.snap.gpu.present {
                 format!("GPU · {}", self.snap.gpu.vendor)
@@ -1243,7 +1756,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 2. Battery Control & Monitor
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Battery, "Baterai & Pengisian Daya", pal);
             ui.add_space(6.0);
@@ -1290,7 +1802,11 @@ impl KernelPulseApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Izinkan Pengisian Daya").size(13.5).color(pal.text));
+                        ui.label(
+                            egui::RichText::new("Izinkan Pengisian Daya")
+                                .size(13.5)
+                                .color(pal.text),
+                        );
                         ui.label(
                             egui::RichText::new("Matikan sementara untuk bypass/jeda cas")
                                 .size(11.0)
@@ -1308,12 +1824,13 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 3. Thermal Zones
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Thermometer, "Sensor Suhu (Thermal Zones)", pal);
             ui.add_space(6.0);
             if self.snap.thermals.is_empty() {
-                ui.label(egui::RichText::new("Tidak ada sensor thermal terbaca.").color(pal.text_dim));
+                ui.label(
+                    egui::RichText::new("Tidak ada sensor thermal terbaca.").color(pal.text_dim),
+                );
             } else {
                 for tz in self.snap.thermals.iter().take(8) {
                     let frac = ((tz.temp_c - 20.0) / 65.0).clamp(0.0, 1.0);
@@ -1332,7 +1849,6 @@ impl KernelPulseApp {
     }
 
     fn render_memory(&mut self, ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<UiAction>) {
-        // 1. LIVE ZRAM Status Card (Read-Only accurate readout)
         card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 section_header(ui, IconKind::Memory, "ZRAM Status Saat Ini (Live)", pal);
@@ -1410,7 +1926,12 @@ impl KernelPulseApp {
                 metric_bar(
                     ui,
                     "Penggunaan ZRAM",
-                    &format!("{:.0} / {} MB ({:.0}%)", used, z.disksize_mb, (frac * 100.0).min(100.0)),
+                    &format!(
+                        "{:.0} / {} MB ({:.0}%)",
+                        used,
+                        z.disksize_mb,
+                        (frac * 100.0).min(100.0)
+                    ),
                     frac,
                     pal.accent,
                     pal,
@@ -1420,7 +1941,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 2. ZRAM Configurator (Explicit Apply — never touches kernel until user clicks Apply!)
         if self.snap.zram.present {
             card(ui, pal, |ui| {
                 section_header(ui, IconKind::Tools, "Ubah Konfigurasi ZRAM", pal);
@@ -1503,7 +2023,6 @@ impl KernelPulseApp {
             ui.add_space(10.0);
         }
 
-        // 3. Virtual Memory (VM) Tunables
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Tools, "Virtual Memory (VM)", pal);
             ui.add_space(6.0);
@@ -1522,20 +2041,33 @@ impl KernelPulseApp {
                     });
                 });
             };
-            vm_row("Swappiness (0-100)", "/proc/sys/vm/swappiness", &mut self.vm_swappiness);
-            vm_row("VFS Cache Pressure", "/proc/sys/vm/vfs_cache_pressure", &mut self.vm_vfs);
+            vm_row(
+                "Swappiness (0-100)",
+                "/proc/sys/vm/swappiness",
+                &mut self.vm_swappiness,
+            );
+            vm_row(
+                "VFS Cache Pressure",
+                "/proc/sys/vm/vfs_cache_pressure",
+                &mut self.vm_vfs,
+            );
             vm_row("Dirty Ratio", "/proc/sys/vm/dirty_ratio", &mut self.vm_dirty);
-            vm_row("Dirty Background Ratio", "/proc/sys/vm/dirty_background_ratio", &mut self.vm_dirty_bg);
+            vm_row(
+                "Dirty Background Ratio",
+                "/proc/sys/vm/dirty_background_ratio",
+                &mut self.vm_dirty_bg,
+            );
         });
 
         ui.add_space(10.0);
 
-        // 4. I/O Schedulers
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Memory, "I/O Scheduler & Read-Ahead", pal);
             ui.add_space(6.0);
             if self.snap.blocks.is_empty() {
-                ui.label(egui::RichText::new("Tidak ada block device terbaca.").color(pal.text_dim));
+                ui.label(
+                    egui::RichText::new("Tidak ada block device terbaca.").color(pal.text_dim),
+                );
             } else {
                 for idx in 0..self.snap.blocks.len() {
                     let b = self.snap.blocks[idx].clone();
@@ -1546,8 +2078,18 @@ impl KernelPulseApp {
                             .color(pal.accent),
                     );
                     ui.add_space(4.0);
-                    if setting_row(ui, "I/O Scheduler", "Antrean baca/tulis storage", &b.scheduler, pal) {
-                        let opts = b.avail_schedulers.iter().map(|s| (s.clone(), s.clone())).collect();
+                    if setting_row(
+                        ui,
+                        "I/O Scheduler",
+                        "Antrean baca/tulis storage",
+                        &b.scheduler,
+                        pal,
+                    ) {
+                        let opts = b
+                            .avail_schedulers
+                            .iter()
+                            .map(|s| (s.clone(), s.clone()))
+                            .collect();
                         actions.push(UiAction::OpenPicker(PickerSheet {
                             title: format!("I/O Scheduler ({})", b.name),
                             subtitle: "Pilih algoritma antrean I/O".to_string(),
@@ -1583,7 +2125,6 @@ impl KernelPulseApp {
     }
 
     fn render_tools(&mut self, ui: &mut egui::Ui, pal: &Palette, actions: &mut Vec<UiAction>) {
-        // 1. Apply on Boot
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Bolt, "Apply on Boot (Magisk / KSU / APatch)", pal);
             ui.add_space(6.0);
@@ -1627,7 +2168,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 2. AnyKernel3 Flasher with Built-in File Picker
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Bolt, "AnyKernel3 ZIP Flasher", pal);
             ui.add_space(6.0);
@@ -1680,7 +2220,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 3. Profiles (Export / Import with File Picker) & Boot Backup
         card(ui, pal, |ui| {
             section_header(ui, IconKind::Folder, "Profil JSON & Backup Boot", pal);
             ui.add_space(6.0);
@@ -1719,7 +2258,6 @@ impl KernelPulseApp {
 
         ui.add_space(10.0);
 
-        // 4. KCAL Color Control (only shown if kernel supports it)
         if self.snap.kcal.present {
             card(ui, pal, |ui| {
                 section_header(ui, IconKind::Palette, "Kalibrasi Layar (KCAL)", pal);
@@ -1743,7 +2281,6 @@ impl KernelPulseApp {
             ui.add_space(10.0);
         }
 
-        // 5. Wakelock Blocker
         if !self.snap.wakelocks.is_empty() {
             card(ui, pal, |ui| {
                 section_header(ui, IconKind::Shield, "Wakelock Blocker", pal);
@@ -1770,20 +2307,21 @@ impl KernelPulseApp {
         };
         let screen = ctx.screen_rect();
 
-        // Dimmed backdrop
         egui::Area::new(egui::Id::new("picker_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 175));
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                );
                 if resp.clicked() {
                     self.picker = None;
                 }
             });
 
-        // Bottom-sheet style panel
         let sheet_h = (screen.height() * 0.62).clamp(280.0, 520.0);
         let sheet_w = (screen.width() - 20.0).min(460.0);
         let pos = Pos2::new(
@@ -1804,17 +2342,26 @@ impl KernelPulseApp {
                         ui.set_min_size(Vec2::new(sheet_w - 32.0, sheet_h - 28.0));
                         ui.set_max_size(Vec2::new(sheet_w - 32.0, sheet_h - 28.0));
 
-                        // Top drag handle bar
-                        let (h_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                        let (h_rect, _) = ui
+                            .allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
                         let bar = Rect::from_center_size(h_rect.center(), Vec2::new(42.0, 4.0));
                         ui.painter().rect_filled(bar, Rounding::same(2.0), pal.border);
                         ui.add_space(6.0);
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&sheet.title).size(16.0).strong().color(pal.text));
+                                ui.label(
+                                    egui::RichText::new(&sheet.title)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
                                 if !sheet.subtitle.is_empty() {
-                                    ui.label(egui::RichText::new(&sheet.subtitle).size(11.5).color(pal.text_dim));
+                                    ui.label(
+                                        egui::RichText::new(&sheet.subtitle)
+                                            .size(11.5)
+                                            .color(pal.text_dim),
+                                    );
                                 }
                             });
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1886,8 +2433,11 @@ impl KernelPulseApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter()
-                    .rect_filled(screen, Rounding::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 190));
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                );
                 if resp.clicked() {
                     self.file_picker.open = false;
                 }
@@ -1912,6 +2462,7 @@ impl KernelPulseApp {
         let entries = self.file_picker.entries.clone();
         let err_msg = self.file_picker.error.clone();
         let mode = self.file_picker.mode;
+        let is_loading = self.file_picker.loading;
 
         egui::Area::new(egui::Id::new("fp_dialog"))
             .order(egui::Order::Tooltip)
@@ -1938,7 +2489,6 @@ impl KernelPulseApp {
                         ui.label(egui::RichText::new(&cur_dir).size(11.5).color(pal.accent));
                         ui.add_space(6.0);
 
-                        // Quick shortcut pills
                         ui.horizontal_wrapped(|ui| {
                             if pill_button(ui, ".. Naik", false, pal.accent, pal) {
                                 let parent = match cur_dir.trim_end_matches('/').rsplit_once('/') {
@@ -1958,7 +2508,8 @@ impl KernelPulseApp {
                                 pal.accent,
                                 pal,
                             ) {
-                                actions.push(UiAction::FilePickerNavigate("/sdcard/Download".to_string()));
+                                actions
+                                    .push(UiAction::FilePickerNavigate("/sdcard/Download".to_string()));
                             }
                             if pill_button(
                                 ui,
@@ -1967,14 +2518,18 @@ impl KernelPulseApp {
                                 pal.accent,
                                 pal,
                             ) {
-                                actions.push(UiAction::FilePickerNavigate("/sdcard/KernelPulse".to_string()));
+                                actions.push(UiAction::FilePickerNavigate(
+                                    "/sdcard/KernelPulse".to_string(),
+                                ));
                             }
                         });
 
                         if mode == FilePickerMode::BackupDir {
                             ui.add_space(6.0);
                             let pick_btn = egui::Button::new(
-                                egui::RichText::new("Pilih Folder Ini").strong().color(Color32::BLACK),
+                                egui::RichText::new("Pilih Folder Ini")
+                                    .strong()
+                                    .color(Color32::BLACK),
                             )
                             .fill(pal.ok)
                             .rounding(Rounding::same(10.0))
@@ -1993,87 +2548,104 @@ impl KernelPulseApp {
                         ui.separator();
                         ui.add_space(4.0);
 
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let mut shown = 0usize;
-                                for entry in &entries {
-                                    if !entry.is_dir {
-                                        if mode == FilePickerMode::BackupDir {
-                                            continue;
-                                        }
-                                        if let Some(ext) = ext_filter {
-                                            if !entry.name.to_lowercase().ends_with(ext) {
+                        if is_loading {
+                            ui.add_space(16.0);
+                            ui.label(
+                                egui::RichText::new("Memuat isi folder...")
+                                    .size(12.5)
+                                    .color(pal.accent),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut shown = 0usize;
+                                    for entry in &entries {
+                                        if !entry.is_dir {
+                                            if mode == FilePickerMode::BackupDir {
                                                 continue;
                                             }
+                                            if let Some(ext) = ext_filter {
+                                                if !entry.name.to_lowercase().ends_with(ext) {
+                                                    continue;
+                                                }
+                                            }
                                         }
-                                    }
-                                    shown += 1;
-                                    let row_w = ui.available_width();
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::new(row_w, 44.0), Sense::click());
-                                    let bg = if resp.hovered() {
-                                        pal.accent.gamma_multiply(0.14)
-                                    } else {
-                                        pal.surface_hi
-                                    };
-                                    ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        Rounding::same(10.0),
-                                        Stroke::new(0.8_f32, pal.border),
-                                    );
-
-                                    let icon_pos = Pos2::new(rect.min.x + 20.0, rect.center().y);
-                                    draw_icon(
-                                        ui.painter(),
-                                        icon_pos,
-                                        17.0,
-                                        if entry.is_dir {
-                                            IconKind::Folder
-                                        } else {
-                                            IconKind::File
-                                        },
-                                        if entry.is_dir { pal.warn } else { pal.accent },
-                                    );
-
-                                    ui.painter().text(
-                                        Pos2::new(rect.min.x + 38.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        &entry.name,
-                                        FontId::proportional(13.0),
-                                        pal.text,
-                                    );
-
-                                    if !entry.is_dir {
-                                        ui.painter().text(
-                                            Pos2::new(rect.max.x - 10.0, rect.center().y),
-                                            Align2::RIGHT_CENTER,
-                                            format_bytes(entry.size_bytes),
-                                            FontId::proportional(11.0),
-                                            pal.text_dim,
+                                        shown += 1;
+                                        let row_w = ui.available_width();
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 44.0),
+                                            Sense::click(),
                                         );
-                                    }
-
-                                    if resp.clicked() {
-                                        if entry.is_dir {
-                                            actions.push(UiAction::FilePickerNavigate(entry.path.clone()));
+                                        let bg = if resp.hovered() {
+                                            pal.accent.gamma_multiply(0.14)
                                         } else {
-                                            actions.push(UiAction::FilePickerSelectFile(entry.path.clone()));
-                                        }
-                                    }
-                                    ui.add_space(4.0);
-                                }
+                                            pal.surface_hi
+                                        };
+                                        ui.painter().rect_filled(rect, Rounding::same(10.0), bg);
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            Rounding::same(10.0),
+                                            Stroke::new(0.8_f32, pal.border),
+                                        );
 
-                                if shown == 0 {
-                                    ui.add_space(16.0);
-                                    ui.label(
-                                        egui::RichText::new("Tidak ada file yang cocok di folder ini.")
+                                        let icon_pos = Pos2::new(rect.min.x + 20.0, rect.center().y);
+                                        draw_icon(
+                                            ui.painter(),
+                                            icon_pos,
+                                            17.0,
+                                            if entry.is_dir {
+                                                IconKind::Folder
+                                            } else {
+                                                IconKind::File
+                                            },
+                                            if entry.is_dir { pal.warn } else { pal.accent },
+                                        );
+
+                                        ui.painter().text(
+                                            Pos2::new(rect.min.x + 38.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &entry.name,
+                                            FontId::proportional(13.0),
+                                            pal.text,
+                                        );
+
+                                        if !entry.is_dir {
+                                            ui.painter().text(
+                                                Pos2::new(rect.max.x - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                format_bytes(entry.size_bytes),
+                                                FontId::proportional(11.0),
+                                                pal.text_dim,
+                                            );
+                                        }
+
+                                        if resp.clicked() {
+                                            if entry.is_dir {
+                                                actions.push(UiAction::FilePickerNavigate(
+                                                    entry.path.clone(),
+                                                ));
+                                            } else {
+                                                actions.push(UiAction::FilePickerSelectFile(
+                                                    entry.path.clone(),
+                                                ));
+                                            }
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+
+                                    if shown == 0 {
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Tidak ada file yang cocok di folder ini.",
+                                            )
                                             .size(12.5)
                                             .color(pal.text_dim),
-                                    );
-                                }
-                            });
+                                        );
+                                    }
+                                });
+                        }
                     });
             });
     }
@@ -2113,15 +2685,27 @@ impl KernelPulseApp {
 
 impl eframe::App for KernelPulseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Periodic read-only sensor refresh (paused while modal open)
+        // 1. Drain any completed background worker results (non-blocking, <0.05ms)
+        self.drain_worker_events();
+
+        // 2. Schedule non-blocking background telemetry refresh every 1.8s
         if self.auto_refresh
+            && !self.loading
+            && !self.refresh_in_flight
+            && self.busy_label.is_none()
             && self.picker.is_none()
             && !self.file_picker.open
-            && self.last_refresh.elapsed() >= Duration::from_millis(1500)
         {
-            self.do_refresh();
+            if self.last_refresh_sent.elapsed() >= Duration::from_millis(1800) {
+                self.refresh_in_flight = true;
+                self.last_refresh_sent = Instant::now();
+                let _ = self.cmd_tx.send(WorkerCmd::RefreshLive {
+                    include_tunables: false,
+                    notify_toast: false,
+                });
+            }
+            ctx.request_repaint_after(Duration::from_millis(1800));
         }
-        ctx.request_repaint_after(Duration::from_millis(1500));
 
         let pal = Palette::new(self.accent);
         let mut actions = Vec::new();
@@ -2136,6 +2720,24 @@ impl eframe::App for KernelPulseApp {
                     .inner_margin(Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
+                if let Some(ref busy_msg) = self.busy_label {
+                    Frame::none()
+                        .fill(pal.accent.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.5)))
+                        .rounding(Rounding::same(10.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(busy_msg)
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                        });
+                    ui.add_space(8.0);
+                }
+
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

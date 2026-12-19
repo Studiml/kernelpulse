@@ -100,7 +100,8 @@ impl RootShell {
         let marker = format!("__KP_END_{}__:", self.seq);
 
         let write_ok = if let Some(ref mut stdin) = self.stdin {
-            let full = format!("{}\nprintf '\\n{}$?\\n'\n", cmd, marker);
+            // Use builtin `echo` instead of external `printf` to avoid fork+exec overhead on Android mksh
+            let full = format!("{}\n_kp_rc=$?\necho ''\necho \"{}$_kp_rc\"\n", cmd, marker);
             stdin.write_all(full.as_bytes()).is_ok() && stdin.flush().is_ok()
         } else {
             false
@@ -179,8 +180,9 @@ impl RootShell {
         }
         let p_esc = shell_escape(path);
         let v_esc = shell_escape(value);
+        // Zero-fork fast path; only forks chmod if initial sysfs write fails
         let cmd = format!(
-            "chmod 644 {p} 2>/dev/null; printf '%s' {v} > {p} 2>/dev/null || echo {v} > {p}",
+            "echo {v} > {p} 2>/dev/null || (chmod 644 {p} 2>/dev/null && echo {v} > {p} 2>/dev/null)",
             p = p_esc,
             v = v_esc
         );
@@ -190,17 +192,21 @@ impl RootShell {
     pub fn list_dir(&mut self, dir: &str) -> Result<Vec<FileEntry>, String> {
         let clean_dir = if dir.is_empty() { "/" } else { dir };
         let esc = shell_escape(clean_dir);
+        // Zero-fork directory listing + single batched `stat` for all regular files
         let cmd = format!(
             "cd {d} 2>/dev/null || exit 2\n\
+             set --\n\
              for f in *; do\n\
                [ \"$f\" = '*' ] && [ ! -e \"$f\" ] && continue\n\
                if [ -d \"$f\" ]; then\n\
-                 printf 'D|%s|0\\n' \"$f\"\n\
+                 echo \"D|0|$f\"\n\
                elif [ -f \"$f\" ]; then\n\
-                 sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0)\n\
-                 printf 'F|%s|%s\\n' \"$f\" \"$sz\"\n\
+                 set -- \"$@\" \"$f\"\n\
                fi\n\
-             done",
+             done\n\
+             if [ \"$#\" -gt 0 ]; then\n\
+               stat -c 'F|%s|%n' \"$@\" 2>/dev/null || for f in \"$@\"; do echo \"F|0|$f\"; done\n\
+             fi",
             d = esc
         );
         let res = self.exec(&cmd);
@@ -218,14 +224,14 @@ impl RootShell {
                 Some(k) => k,
                 None => continue,
             };
-            let name = match parts.next() {
-                Some(n) if !n.is_empty() => n.to_string(),
-                _ => continue,
-            };
             let size_bytes = parts
                 .next()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
+            let name = match parts.next() {
+                Some(n) if !n.is_empty() => n.to_string(),
+                _ => continue,
+            };
             let full_path = if base.is_empty() {
                 format!("/{}", name)
             } else {
