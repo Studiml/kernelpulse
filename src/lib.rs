@@ -448,20 +448,25 @@ impl KernelPulseApp {
                     .id_salt(format!("tun_{}", c.name))
                     .show(ui, |ui| {
                         for (t_name, t_path, t_val) in &c.tunables {
-                            let buf = self
-                                .tunable_edits
-                                .entry(t_path.clone())
-                                .or_insert_with(|| t_val.clone());
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(t_name).size(12.0_f32));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Set").clicked() {
-                                        let v = buf.clone();
-                                        self.apply_tweak(t_path, &v, t_name);
-                                    }
-                                    ui.add(egui::TextEdit::singleline(buf).desired_width(82.0_f32));
+                            let mut clicked_val: Option<String> = None;
+                            {
+                                let buf = self
+                                    .tunable_edits
+                                    .entry(t_path.clone())
+                                    .or_insert_with(|| t_val.clone());
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(t_name).size(12.0_f32));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.button("Set").clicked() {
+                                            clicked_val = Some(buf.clone());
+                                        }
+                                        ui.add(egui::TextEdit::singleline(buf).desired_width(82.0_f32));
+                                    });
                                 });
-                            });
+                            }
+                            if let Some(v) = clicked_val {
+                                self.apply_tweak(t_path, &v, t_name);
+                            }
                         }
                     });
                 }
