@@ -34,12 +34,14 @@ impl AndroidBridge {
             return None;
         }
         let vm = JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM).ok()?;
-        let mut env = vm.attach_current_thread().ok()?;
-        // ManuallyDrop prevents DeleteLocalRef on android-activity's owned global ref
-        let act_ref = std::mem::ManuallyDrop::new(JObject::from_raw(
-            activity_ptr as jni::sys::jobject,
-        ));
-        let activity = env.new_global_ref(&*act_ref).ok()?;
+        let activity = {
+            let env = vm.attach_current_thread().ok()?;
+            // ManuallyDrop prevents DeleteLocalRef on android-activity's owned global ref
+            let act_ref = std::mem::ManuallyDrop::new(JObject::from_raw(
+                activity_ptr as jni::sys::jobject,
+            ));
+            env.new_global_ref(&*act_ref).ok()?
+        };
         Some(Self {
             vm,
             activity,
@@ -50,7 +52,7 @@ impl AndroidBridge {
     /// Reads exact Android `PowerManager.isInteractive()` + `SystemClock.elapsedRealtime()` / `uptimeMillis()`.
     pub fn sample_clock_and_screen(&self) -> Option<ClockSample> {
         let mut env = self.vm.attach_current_thread().ok()?;
-        let res: jni::errors::Result<ClockSample> = env.with_local_frame(16, |env| {
+        let res: jni::errors::Result<ClockSample> = env.with_local_frame(32, |env| {
             let rt = env
                 .call_static_method("android/os/SystemClock", "elapsedRealtime", "()J", &[])?
                 .j()?;
@@ -106,28 +108,61 @@ impl AndroidBridge {
             ],
         )?;
 
-        let desc = env.new_string(
+        if let Ok(desc) = env.new_string(
             "Notifikasi senyap & persisten untuk memantau arus baterai, suhu GPU/CPU, dan idle drain.",
-        )?;
-        let _ = env.call_method(
-            &chan,
-            "setDescription",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(desc.as_ref())],
-        );
+        ) {
+            if env
+                .call_method(
+                    &chan,
+                    "setDescription",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(desc.as_ref())],
+                )
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
+        } else {
+            let _ = env.exception_clear();
+        }
 
         let null_obj = JObject::null();
-        let _ = env.call_method(
-            &chan,
-            "setSound",
-            "(Landroid/net/Uri;Landroid/media/AudioAttributes;)V",
-            &[JValue::Object(&null_obj), JValue::Object(&null_obj)],
-        );
-        let _ = env.call_method(&chan, "enableVibration", "(Z)V", &[JValue::Bool(0)]);
-        let _ = env.call_method(&chan, "enableLights", "(Z)V", &[JValue::Bool(0)]);
-        let _ = env.call_method(&chan, "setShowBadge", "(Z)V", &[JValue::Bool(0)]);
+        if env
+            .call_method(
+                &chan,
+                "setSound",
+                "(Landroid/net/Uri;Landroid/media/AudioAttributes;)V",
+                &[JValue::Object(&null_obj), JValue::Object(&null_obj)],
+            )
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+        if env
+            .call_method(&chan, "enableVibration", "(Z)V", &[JValue::Bool(0)])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+        if env
+            .call_method(&chan, "enableLights", "(Z)V", &[JValue::Bool(0)])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
+        if env
+            .call_method(&chan, "setShowBadge", "(Z)V", &[JValue::Bool(0)])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
         // VISIBILITY_PUBLIC = 1
-        let _ = env.call_method(&chan, "setLockscreenVisibility", "(I)V", &[JValue::Int(1)]);
+        if env
+            .call_method(&chan, "setLockscreenVisibility", "(I)V", &[JValue::Int(1)])
+            .is_err()
+        {
+            let _ = env.exception_clear();
+        }
 
         env.call_method(
             nm,
@@ -156,7 +191,7 @@ impl AndroidBridge {
             .attach_current_thread()
             .map_err(|e| format!("JNI attach gagal: {}", e))?;
 
-        let res: jni::errors::Result<()> = env.with_local_frame(48, |env| {
+        let res: jni::errors::Result<()> = env.with_local_frame(96, |env| {
             let svc = env.new_string("notification")?;
             let nm = env
                 .call_method(
@@ -188,10 +223,16 @@ impl AndroidBridge {
             } else {
                 "ic_dialog_info"
             };
-            let icon_id = env
+            let icon_id = match env
                 .get_static_field("android/R$drawable", icon_field, "I")
                 .and_then(|v| v.i())
-                .unwrap_or(0x0108_009b_i32);
+            {
+                Ok(id) => id,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    0x0108_009b_i32
+                }
+            };
 
             let _ = env.call_method(
                 &builder,
@@ -217,16 +258,19 @@ impl AndroidBridge {
             )?;
 
             if !sub_text.is_empty() {
-                let j_sub = env.new_string(sub_text)?;
-                if env
-                    .call_method(
-                        &builder,
-                        "setSubText",
-                        "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;",
-                        &[JValue::Object(j_sub.as_ref())],
-                    )
-                    .is_err()
-                {
+                if let Ok(j_sub) = env.new_string(sub_text) {
+                    if env
+                        .call_method(
+                            &builder,
+                            "setSubText",
+                            "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;",
+                            &[JValue::Object(j_sub.as_ref())],
+                        )
+                        .is_err()
+                    {
+                        let _ = env.exception_clear();
+                    }
+                } else {
                     let _ = env.exception_clear();
                 }
             }
@@ -278,20 +322,33 @@ impl AndroidBridge {
                 "(I)Landroid/app/Notification$Builder;",
                 &[JValue::Int(1)],
             )?;
-            let _ = env.call_method(
-                &builder,
-                "setColor",
-                "(I)Landroid/app/Notification$Builder;",
-                &[JValue::Int(accent_argb as i32)],
-            );
+            if env
+                .call_method(
+                    &builder,
+                    "setColor",
+                    "(I)Landroid/app/Notification$Builder;",
+                    &[JValue::Int(accent_argb as i32)],
+                )
+                .is_err()
+            {
+                let _ = env.exception_clear();
+            }
 
-            let j_cat = env.new_string("status")?;
-            let _ = env.call_method(
-                &builder,
-                "setCategory",
-                "(Ljava/lang/String;)Landroid/app/Notification$Builder;",
-                &[JValue::Object(j_cat.as_ref())],
-            );
+            if let Ok(j_cat) = env.new_string("status") {
+                if env
+                    .call_method(
+                        &builder,
+                        "setCategory",
+                        "(Ljava/lang/String;)Landroid/app/Notification$Builder;",
+                        &[JValue::Object(j_cat.as_ref())],
+                    )
+                    .is_err()
+                {
+                    let _ = env.exception_clear();
+                }
+            } else {
+                let _ = env.exception_clear();
+            }
 
             // Tap notification -> open KernelPulse
             if let Ok(pm_val) = env.call_method(
@@ -376,7 +433,7 @@ impl AndroidBridge {
 
     pub fn cancel_notification(&self) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
-            let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
+            let res: jni::errors::Result<()> = env.with_local_frame(24, |env| {
                 let svc = env.new_string("notification")?;
                 let nm = env
                     .call_method(
