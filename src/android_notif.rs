@@ -1,0 +1,424 @@
+#[cfg(target_os = "android")]
+use jni::objects::{GlobalRef, JObject, JValue};
+#[cfg(target_os = "android")]
+use jni::JavaVM;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const NOTIF_ID: i32 = 1001;
+pub const CHANNEL_ID: &str = "kernelpulse_batmon_silent_v1";
+pub const CHANNEL_NAME: &str = "KernelPulse Battery Monitor (Senyap)";
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClockSample {
+    pub screen_on: bool,
+    pub elapsed_realtime_ms: u64,
+    pub uptime_ms: u64,
+}
+
+#[cfg(target_os = "android")]
+pub struct AndroidBridge {
+    vm: JavaVM,
+    activity: GlobalRef,
+    channel_ready: AtomicBool,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidBridge {
+    /// Safely captures `JavaVM` and a `GlobalRef` to the Android `NativeActivity`.
+    pub unsafe fn from_raw(
+        vm_ptr: *mut std::ffi::c_void,
+        activity_ptr: *mut std::ffi::c_void,
+    ) -> Option<Self> {
+        if vm_ptr.is_null() || activity_ptr.is_null() {
+            return None;
+        }
+        let vm = JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM).ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        // ManuallyDrop prevents DeleteLocalRef on android-activity's owned global ref
+        let act_ref = std::mem::ManuallyDrop::new(JObject::from_raw(
+            activity_ptr as jni::sys::jobject,
+        ));
+        let activity = env.new_global_ref(&*act_ref).ok()?;
+        Some(Self {
+            vm,
+            activity,
+            channel_ready: AtomicBool::new(false),
+        })
+    }
+
+    /// Reads exact Android `PowerManager.isInteractive()` + `SystemClock.elapsedRealtime()` / `uptimeMillis()`.
+    pub fn sample_clock_and_screen(&self) -> Option<ClockSample> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let res: jni::errors::Result<ClockSample> = env.with_local_frame(16, |env| {
+            let rt = env
+                .call_static_method("android/os/SystemClock", "elapsedRealtime", "()J", &[])?
+                .j()?;
+            let up = env
+                .call_static_method("android/os/SystemClock", "uptimeMillis", "()J", &[])?
+                .j()?;
+
+            let svc = env.new_string("power")?;
+            let pm = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(svc.as_ref())],
+                )?
+                .l()?;
+
+            let screen_on = if !pm.is_null() {
+                env.call_method(&pm, "isInteractive", "()Z", &[])?.z()?
+            } else {
+                true
+            };
+
+            Ok(ClockSample {
+                screen_on,
+                elapsed_realtime_ms: rt.max(0) as u64,
+                uptime_ms: up.max(0) as u64,
+            })
+        });
+        match res {
+            Ok(sample) => Some(sample),
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
+    fn ensure_channel(&self, env: &mut jni::JNIEnv<'_>, nm: &JObject<'_>) -> jni::errors::Result<()> {
+        if self.channel_ready.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let ch_id = env.new_string(CHANNEL_ID)?;
+        let ch_name = env.new_string(CHANNEL_NAME)?;
+        // IMPORTANCE_LOW = 2 (Silent: no sound, no vibration, no heads-up pop-up)
+        let chan = env.new_object(
+            "android/app/NotificationChannel",
+            "(Ljava/lang/String;Ljava/lang/CharSequence;I)V",
+            &[
+                JValue::Object(ch_id.as_ref()),
+                JValue::Object(ch_name.as_ref()),
+                JValue::Int(2),
+            ],
+        )?;
+
+        let desc = env.new_string(
+            "Notifikasi senyap & persisten untuk memantau arus baterai, suhu GPU/CPU, dan idle drain.",
+        )?;
+        let _ = env.call_method(
+            &chan,
+            "setDescription",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(desc.as_ref())],
+        );
+
+        let null_obj = JObject::null();
+        let _ = env.call_method(
+            &chan,
+            "setSound",
+            "(Landroid/net/Uri;Landroid/media/AudioAttributes;)V",
+            &[JValue::Object(&null_obj), JValue::Object(&null_obj)],
+        );
+        let _ = env.call_method(&chan, "enableVibration", "(Z)V", &[JValue::Bool(0)]);
+        let _ = env.call_method(&chan, "enableLights", "(Z)V", &[JValue::Bool(0)]);
+        let _ = env.call_method(&chan, "setShowBadge", "(Z)V", &[JValue::Bool(0)]);
+        // VISIBILITY_PUBLIC = 1
+        let _ = env.call_method(&chan, "setLockscreenVisibility", "(I)V", &[JValue::Int(1)]);
+
+        env.call_method(
+            nm,
+            "createNotificationChannel",
+            "(Landroid/app/NotificationChannel;)V",
+            &[JValue::Object(&chan)],
+        )?
+        .v()?;
+
+        self.channel_ready.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Posts or updates the silent ongoing FKM-style battery monitor notification.
+    pub fn post_notification(
+        &self,
+        title: &str,
+        compact_text: &str,
+        big_text: &str,
+        sub_text: &str,
+        charging: bool,
+        accent_argb: u32,
+    ) -> Result<(), String> {
+        let mut env = self
+            .vm
+            .attach_current_thread()
+            .map_err(|e| format!("JNI attach gagal: {}", e))?;
+
+        let res: jni::errors::Result<()> = env.with_local_frame(48, |env| {
+            let svc = env.new_string("notification")?;
+            let nm = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(svc.as_ref())],
+                )?
+                .l()?;
+            if nm.is_null() {
+                return Ok(());
+            }
+
+            self.ensure_channel(env, &nm)?;
+
+            let ch_id = env.new_string(CHANNEL_ID)?;
+            let builder = env.new_object(
+                "android/app/Notification$Builder",
+                "(Landroid/content/Context;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(self.activity.as_obj()),
+                    JValue::Object(ch_id.as_ref()),
+                ],
+            )?;
+
+            // Standard built-in Android drawable icons (safe API 1..35)
+            let icon_field = if charging {
+                "ic_lock_idle_charging"
+            } else {
+                "ic_dialog_info"
+            };
+            let icon_id = env
+                .get_static_field("android/R$drawable", icon_field, "I")
+                .and_then(|v| v.i())
+                .unwrap_or(0x0108_009b_i32);
+
+            let _ = env.call_method(
+                &builder,
+                "setSmallIcon",
+                "(I)Landroid/app/Notification$Builder;",
+                &[JValue::Int(icon_id)],
+            )?;
+
+            let j_title = env.new_string(title)?;
+            let _ = env.call_method(
+                &builder,
+                "setContentTitle",
+                "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;",
+                &[JValue::Object(j_title.as_ref())],
+            )?;
+
+            let j_compact = env.new_string(compact_text)?;
+            let _ = env.call_method(
+                &builder,
+                "setContentText",
+                "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;",
+                &[JValue::Object(j_compact.as_ref())],
+            )?;
+
+            if !sub_text.is_empty() {
+                let j_sub = env.new_string(sub_text)?;
+                if env
+                    .call_method(
+                        &builder,
+                        "setSubText",
+                        "(Ljava/lang/CharSequence;)Landroid/app/Notification$Builder;",
+                        &[JValue::Object(j_sub.as_ref())],
+                    )
+                    .is_err()
+                {
+                    let _ = env.exception_clear();
+                }
+            }
+
+            // Expanded multi-line BigTextStyle (FKM style)
+            let style = env.new_object("android/app/Notification$BigTextStyle", "()V", &[])?;
+            let j_big = env.new_string(big_text)?;
+            let _ = env.call_method(
+                &style,
+                "bigText",
+                "(Ljava/lang/CharSequence;)Landroid/app/Notification$BigTextStyle;",
+                &[JValue::Object(j_big.as_ref())],
+            )?;
+            let _ = env.call_method(
+                &style,
+                "setBigContentTitle",
+                "(Ljava/lang/CharSequence;)Landroid/app/Notification$BigTextStyle;",
+                &[JValue::Object(j_title.as_ref())],
+            )?;
+            let _ = env.call_method(
+                &builder,
+                "setStyle",
+                "(Landroid/app/Notification$Style;)Landroid/app/Notification$Builder;",
+                &[JValue::Object(&style)],
+            )?;
+
+            // Silent, persistent (ongoing), alert-once, visible on lockscreen
+            let _ = env.call_method(
+                &builder,
+                "setOngoing",
+                "(Z)Landroid/app/Notification$Builder;",
+                &[JValue::Bool(1)],
+            )?;
+            let _ = env.call_method(
+                &builder,
+                "setOnlyAlertOnce",
+                "(Z)Landroid/app/Notification$Builder;",
+                &[JValue::Bool(1)],
+            )?;
+            let _ = env.call_method(
+                &builder,
+                "setShowWhen",
+                "(Z)Landroid/app/Notification$Builder;",
+                &[JValue::Bool(0)],
+            )?;
+            let _ = env.call_method(
+                &builder,
+                "setVisibility",
+                "(I)Landroid/app/Notification$Builder;",
+                &[JValue::Int(1)],
+            )?;
+            let _ = env.call_method(
+                &builder,
+                "setColor",
+                "(I)Landroid/app/Notification$Builder;",
+                &[JValue::Int(accent_argb as i32)],
+            );
+
+            let j_cat = env.new_string("status")?;
+            let _ = env.call_method(
+                &builder,
+                "setCategory",
+                "(Ljava/lang/String;)Landroid/app/Notification$Builder;",
+                &[JValue::Object(j_cat.as_ref())],
+            );
+
+            // Tap notification -> open KernelPulse
+            if let Ok(pm_val) = env.call_method(
+                self.activity.as_obj(),
+                "getPackageManager",
+                "()Landroid/content/pm/PackageManager;",
+                &[],
+            ) {
+                if let Ok(pm) = pm_val.l() {
+                    if !pm.is_null() {
+                        if let Ok(pkg_val) = env.call_method(
+                            self.activity.as_obj(),
+                            "getPackageName",
+                            "()Ljava/lang/String;",
+                            &[],
+                        ) {
+                            if let Ok(pkg_obj) = pkg_val.l() {
+                                if let Ok(intent_val) = env.call_method(
+                                    &pm,
+                                    "getLaunchIntentForPackage",
+                                    "(Ljava/lang/String;)Landroid/content/Intent;",
+                                    &[JValue::Object(&pkg_obj)],
+                                ) {
+                                    if let Ok(intent_obj) = intent_val.l() {
+                                        if !intent_obj.is_null() {
+                                            // FLAG_IMMUTABLE (0x04000000) | FLAG_UPDATE_CURRENT (0x08000000)
+                                            if let Ok(pi_val) = env.call_static_method(
+                                                "android/app/PendingIntent",
+                                                "getActivity",
+                                                "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;",
+                                                &[
+                                                    JValue::Object(self.activity.as_obj()),
+                                                    JValue::Int(0),
+                                                    JValue::Object(&intent_obj),
+                                                    JValue::Int(0x0C00_0000_i32),
+                                                ],
+                                            ) {
+                                                if let Ok(pi_obj) = pi_val.l() {
+                                                    if !pi_obj.is_null() {
+                                                        let _ = env.call_method(
+                                                            &builder,
+                                                            "setContentIntent",
+                                                            "(Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;",
+                                                            &[JValue::Object(&pi_obj)],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = env.exception_clear();
+
+            let notif = env
+                .call_method(&builder, "build", "()Landroid/app/Notification;", &[])?
+                .l()?;
+            if !notif.is_null() {
+                env.call_method(
+                    &nm,
+                    "notify",
+                    "(ILandroid/app/Notification;)V",
+                    &[JValue::Int(NOTIF_ID), JValue::Object(&notif)],
+                )?
+                .v()?;
+            }
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = env.exception_clear();
+                Err(format!("Gagal kirim notifikasi Android: {}", e))
+            }
+        }
+    }
+
+    pub fn cancel_notification(&self) {
+        if let Ok(mut env) = self.vm.attach_current_thread() {
+            let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
+                let svc = env.new_string("notification")?;
+                let nm = env
+                    .call_method(
+                        self.activity.as_obj(),
+                        "getSystemService",
+                        "(Ljava/lang/String;)Ljava/lang/Object;",
+                        &[JValue::Object(svc.as_ref())],
+                    )?
+                    .l()?;
+                if !nm.is_null() {
+                    env.call_method(&nm, "cancel", "(I)V", &[JValue::Int(NOTIF_ID)])?
+                        .v()?;
+                }
+                Ok(())
+            });
+            if res.is_err() {
+                let _ = env.exception_clear();
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub struct AndroidBridge;
+
+#[cfg(not(target_os = "android"))]
+impl AndroidBridge {
+    pub fn sample_clock_and_screen(&self) -> Option<ClockSample> {
+        None
+    }
+
+    pub fn post_notification(
+        &self,
+        _title: &str,
+        _compact_text: &str,
+        _big_text: &str,
+        _sub_text: &str,
+        _charging: bool,
+        _accent_argb: u32,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn cancel_notification(&self) {}
+}

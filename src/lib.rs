@@ -1,7 +1,11 @@
+mod android_notif;
+mod batmon;
 mod kernel;
 mod shell;
 mod ui;
 
+use android_notif::AndroidBridge;
+use batmon::{format_duration_min, format_duration_ms, BatMonHandle};
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Frame, Margin, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use kernel::{
@@ -12,6 +16,7 @@ use kernel::{
 use shell::{FileEntry, RootShell};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use ui::{
@@ -114,6 +119,12 @@ enum UiAction {
     FilePickerSelectCurrentDir,
     RunBootBackup,
     RunFlashZip,
+    ToggleBatNotif(bool),
+    ToggleBatNotifGpu(bool),
+    ToggleBatNotifCpu(bool),
+    ToggleBatNotifAutoReset(bool),
+    SetBatNotifInterval(u64),
+    ResetBatMonSession,
 }
 
 enum WorkerCmd {
@@ -769,6 +780,7 @@ fn spawn_worker(ctx: egui::Context, cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<
 pub struct KernelPulseApp {
     cmd_tx: Sender<WorkerCmd>,
     evt_rx: Receiver<WorkerEvt>,
+    batmon: BatMonHandle,
     loading: bool,
     refresh_in_flight: bool,
     busy_label: Option<String>,
@@ -810,7 +822,10 @@ pub struct KernelPulseApp {
 }
 
 impl KernelPulseApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        bridge: Option<Arc<AndroidBridge>>,
+    ) -> Self {
         let accent = AccentTheme::Cyan;
         let pal = Palette::new(accent);
         apply_theme(&cc.egui_ctx, &pal);
@@ -822,6 +837,9 @@ impl KernelPulseApp {
         spawn_worker(cc.egui_ctx.clone(), cmd_rx, evt_tx);
         let _ = cmd_tx.send(WorkerCmd::Init);
 
+        // Spawn independent FKM-style silent Battery Monitor & Notification thread
+        let batmon = BatMonHandle::start(bridge);
+
         let mut snap = DeviceSnapshot::default();
         snap.system.device_model = "Memuat perangkat...".to_string();
         snap.system.kernel_short = "Memindai kernel...".to_string();
@@ -829,6 +847,7 @@ impl KernelPulseApp {
         Self {
             cmd_tx,
             evt_rx,
+            batmon,
             loading: true,
             refresh_in_flight: false,
             busy_label: None,
@@ -984,6 +1003,12 @@ impl KernelPulseApp {
                     self.accent = self.accent.next();
                     let pal = Palette::new(self.accent);
                     apply_theme(ctx, &pal);
+                    let c = self.accent.color();
+                    let argb = ((c.a() as u32) << 24)
+                        | ((c.r() as u32) << 16)
+                        | ((c.g() as u32) << 8)
+                        | (c.b() as u32);
+                    self.batmon.update_config(|cfg| cfg.accent_argb = argb);
                     self.show_toast(format!("Tema aksen: {}", self.accent.name()), true);
                 }
                 UiAction::OpenPicker(sheet) => {
@@ -1133,6 +1158,42 @@ impl KernelPulseApp {
                             .cmd_tx
                             .send(WorkerCmd::RunFlashZip(self.selected_zip.clone()));
                     }
+                }
+                UiAction::ToggleBatNotif(on) => {
+                    let c = self.accent.color();
+                    let argb = ((c.a() as u32) << 24)
+                        | ((c.r() as u32) << 16)
+                        | ((c.g() as u32) << 8)
+                        | (c.b() as u32);
+                    self.batmon.update_config(|cfg| {
+                        cfg.enabled = on;
+                        cfg.accent_argb = argb;
+                    });
+                    self.show_toast(
+                        if on {
+                            "Notifikasi monitor baterai senyap diaktifkan"
+                        } else {
+                            "Notifikasi monitor baterai dimatikan"
+                        },
+                        true,
+                    );
+                }
+                UiAction::ToggleBatNotifGpu(v) => {
+                    self.batmon.update_config(|cfg| cfg.show_gpu_temp = v);
+                }
+                UiAction::ToggleBatNotifCpu(v) => {
+                    self.batmon.update_config(|cfg| cfg.show_cpu_temp = v);
+                }
+                UiAction::ToggleBatNotifAutoReset(v) => {
+                    self.batmon.update_config(|cfg| cfg.auto_reset_unplug = v);
+                }
+                UiAction::SetBatNotifInterval(secs) => {
+                    self.batmon.update_config(|cfg| cfg.interval_secs = secs);
+                    self.show_toast(format!("Interval update notifikasi: {} detik", secs), true);
+                }
+                UiAction::ResetBatMonSession => {
+                    self.batmon.request_reset();
+                    self.show_toast("Statistik sesi Active/Idle/Deep Sleep direset", true);
                 }
             }
         }
@@ -1454,6 +1515,55 @@ impl KernelPulseApp {
                 .size(11.5)
                 .color(pal.text_dim),
             );
+
+            let (bm, bm_cfg) = self.batmon.snapshot_and_config();
+            ui.add_space(6.0);
+            let act_s = match bm.active_drain_pct_h {
+                Some(v) if bm.active_drain_is_est => format!("~{:.1}%/j", v),
+                Some(v) => format!("{:.1}%/j", v),
+                None => "--".to_string(),
+            };
+            let idle_s = bm
+                .idle_drain_pct_h
+                .map(|v| format!("{:.1}%/j", v))
+                .unwrap_or_else(|| "--".to_string());
+            let ds_s = bm
+                .deep_sleep_pct
+                .map(|v| format!("{:.0}%", v))
+                .unwrap_or_else(|| "--".to_string());
+            let gpu_t = bm
+                .gpu_temp_c
+                .map(|t| format!(" · GPU {:.0}°C", t))
+                .unwrap_or_default();
+            let notif_tag = if bm_cfg.enabled { "Notif ON" } else { "Notif OFF" };
+            let notif_col = if bm_cfg.enabled { pal.ok } else { pal.text_dim };
+
+            Frame::none()
+                .fill(pal.surface_hi)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Aktif {} · Idle {} · Deep Sleep {}{}",
+                                act_s, idle_s, ds_s, gpu_t
+                            ))
+                            .size(11.5)
+                            .color(pal.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(notif_tag)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(notif_col),
+                            );
+                        });
+                    });
+                });
         });
 
         ui.add_space(10.0);
@@ -1819,6 +1929,317 @@ impl KernelPulseApp {
                         }
                     });
                 });
+            }
+        });
+
+        ui.add_space(10.0);
+
+        // FKM-Style Silent Battery Monitor & Persistent Notification Card
+        card(ui, pal, |ui| {
+            let (bm, bm_cfg) = self.batmon.snapshot_and_config();
+
+            ui.horizontal(|ui| {
+                section_header(
+                    ui,
+                    IconKind::Bell,
+                    "Notifikasi Monitor Baterai (Senyap)",
+                    pal,
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (st_col, st_txt) = if bm_cfg.enabled {
+                        (pal.ok, "AKTIF")
+                    } else {
+                        (pal.text_dim, "NONAKTIF")
+                    };
+                    Frame::none()
+                        .fill(st_col.gamma_multiply(0.16))
+                        .stroke(Stroke::new(1.0_f32, st_col.gamma_multiply(0.5)))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(8.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(st_txt)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(st_col),
+                            );
+                        });
+                });
+            });
+            ui.add_space(6.0);
+
+            // Main Silent Ongoing Notification Switch
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Notifikasi Persisten Senyap (ala FKM)")
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Tanpa suara, getar, atau pop-up · Info arus, suhu Bat/GPU/CPU & idle drain",
+                        )
+                        .size(11.0)
+                        .color(pal.text_dim),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if material_switch(ui, bm_cfg.enabled, pal.accent, pal).clicked() {
+                        actions.push(UiAction::ToggleBatNotif(!bm_cfg.enabled));
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Live 2x2 FKM Telemetry KPI Grid
+            let (arus_title, arus_val, arus_col) = if bm.is_charging {
+                (
+                    "Arus Masuk",
+                    format!("+{:.0} mA", bm.current_ma.abs()),
+                    pal.ok,
+                )
+            } else {
+                (
+                    "Arus Keluar",
+                    format!("-{:.0} mA", bm.current_ma.abs()),
+                    pal.warn,
+                )
+            };
+            let arus_sub = format!(
+                "{:.2} W · Rata2 {}{:.0} mA",
+                bm.power_watts.abs(),
+                if bm.is_charging { "+" } else { "-" },
+                bm.avg_current_ma.abs()
+            );
+
+            let gpu_t_txt = bm
+                .gpu_temp_c
+                .map(|t| format!("GPU {:.1}°C", t))
+                .unwrap_or_else(|| "GPU --".to_string());
+            let cpu_t_txt = bm
+                .cpu_temp_c
+                .map(|t| format!("CPU {:.1}°C", t))
+                .unwrap_or_else(|| "CPU --".to_string());
+            let temp_col = if bm.battery_temp_c >= 42.0 {
+                pal.danger
+            } else if bm.battery_temp_c >= 38.0 {
+                pal.warn
+            } else {
+                pal.accent
+            };
+
+            ui.columns(2, |cols| {
+                stat_box(&mut cols[0], arus_title, &arus_val, &arus_sub, arus_col, pal);
+                stat_box(
+                    &mut cols[1],
+                    "Suhu Bat · GPU · CPU",
+                    &format!("Bat {:.1}°C", bm.battery_temp_c),
+                    &format!("{} · {}", gpu_t_txt, cpu_t_txt),
+                    temp_col,
+                    pal,
+                );
+            });
+
+            ui.add_space(6.0);
+
+            let act_val = match bm.active_drain_pct_h {
+                Some(v) if bm.active_drain_is_est => format!("~{:.1}%/j", v),
+                Some(v) => format!("{:.1}%/j", v),
+                None => "--".to_string(),
+            };
+            let act_sub = format!(
+                "SoT {} · -{:.0}%",
+                format_duration_ms(bm.session.screen_on_ms),
+                bm.session.active_drop_pct
+            );
+
+            let idle_val = bm
+                .idle_drain_pct_h
+                .map(|v| format!("{:.1}%/j", v))
+                .unwrap_or_else(|| "--".to_string());
+            let ds_pct_txt = bm
+                .deep_sleep_pct
+                .map(|v| format!("{:.0}%", v))
+                .unwrap_or_else(|| "--".to_string());
+            let idle_sub = format!(
+                "Off {} · DS {}",
+                format_duration_ms(bm.session.screen_off_ms),
+                ds_pct_txt
+            );
+
+            ui.columns(2, |cols| {
+                stat_box(
+                    &mut cols[0],
+                    "Active Drain (SoT)",
+                    &act_val,
+                    &act_sub,
+                    pal.accent,
+                    pal,
+                );
+                stat_box(
+                    &mut cols[1],
+                    "Idle & Deep Sleep",
+                    &idle_val,
+                    &idle_sub,
+                    pal.ok,
+                    pal,
+                );
+            });
+
+            ui.add_space(6.0);
+            let est_txt = match (bm.is_charging, bm.est_minutes) {
+                (true, Some(m)) => format!("Estimasi Penuh: ~{}", format_duration_min(m)),
+                (false, Some(m)) => format!("Estimasi Sisa: ~{}", format_duration_min(m)),
+                _ => format!("Status: {}", bm.status),
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · Deep Sleep {} · Awake Off {} · {:.0} mAh",
+                    est_txt,
+                    format_duration_ms(bm.session.deep_sleep_ms),
+                    format_duration_ms(bm.session.awake_off_ms),
+                    bm.capacity_mah
+                ))
+                .size(11.0)
+                .color(pal.text_dim),
+            );
+
+            ui.add_space(10.0);
+
+            // Toggles: GPU Temp, CPU Temp, Auto-Reset
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Tampilkan Suhu GPU di Notifikasi")
+                            .size(12.5)
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Sensor terdeteksi: {}", bm.gpu_sensor_name))
+                            .size(10.5)
+                            .color(pal.text_dim),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if material_switch(ui, bm_cfg.show_gpu_temp, pal.accent, pal).clicked() {
+                        actions.push(UiAction::ToggleBatNotifGpu(!bm_cfg.show_gpu_temp));
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Tampilkan Suhu CPU di Notifikasi")
+                            .size(12.5)
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Sensor terdeteksi: {}", bm.cpu_sensor_name))
+                            .size(10.5)
+                            .color(pal.text_dim),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if material_switch(ui, bm_cfg.show_cpu_temp, pal.accent, pal).clicked() {
+                        actions.push(UiAction::ToggleBatNotifCpu(!bm_cfg.show_cpu_temp));
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Auto-Reset Sesi saat Cabut Charger (≥90%)")
+                            .size(12.5)
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new("Otomatis hitung ulang Active/Idle drain dari awal")
+                            .size(10.5)
+                            .color(pal.text_dim),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if material_switch(ui, bm_cfg.auto_reset_unplug, pal.ok, pal).clicked() {
+                        actions.push(UiAction::ToggleBatNotifAutoReset(!bm_cfg.auto_reset_unplug));
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            // Interval selector + Reset Session button
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Update (layar nyala):")
+                        .size(11.5)
+                        .color(pal.text_dim),
+                );
+                for secs in [3_u64, 5, 10, 15] {
+                    if pill_button(
+                        ui,
+                        &format!("{}d", secs),
+                        bm_cfg.interval_secs == secs,
+                        pal.accent,
+                        pal,
+                    ) {
+                        actions.push(UiAction::SetBatNotifInterval(secs));
+                    }
+                }
+                if pill_button(ui, "Reset Sesi", false, pal.warn, pal) {
+                    actions.push(UiAction::ResetBatMonSession);
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // Live Notification Preview Box
+            Frame::none()
+                .fill(Color32::from_rgb(8, 10, 14))
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(10.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new("PREVIEW NOTIFIKASI (EXPANDED)")
+                            .size(10.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(&bm.notif_title)
+                            .size(12.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        egui::RichText::new(&bm.notif_compact)
+                            .size(11.0)
+                            .color(pal.accent.gamma_multiply(0.9)),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&bm.notif_big)
+                            .size(11.0)
+                            .color(pal.text_dim),
+                    );
+                });
+
+            if let Some(ref err) = bm.last_error {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!("Catatan Notif: {}", err))
+                        .size(11.0)
+                        .color(pal.danger),
+                );
             }
         });
 
@@ -2767,6 +3188,12 @@ impl eframe::App for KernelPulseApp {
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     std::env::set_var("RUST_BACKTRACE", "full");
+
+    let bridge = unsafe {
+        AndroidBridge::from_raw(app.vm_as_ptr(), app.activity_as_ptr())
+    }
+    .map(Arc::new);
+
     let options = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(move |builder| {
             builder.with_android_app(app);
@@ -2776,6 +3203,6 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     let _ = eframe::run_native(
         "KernelPulse",
         options,
-        Box::new(|cc| Ok(Box::new(KernelPulseApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(KernelPulseApp::new(cc, bridge)))),
     );
 }

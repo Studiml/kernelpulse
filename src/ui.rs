@@ -121,6 +121,7 @@ pub enum IconKind {
     Thermometer,
     Shield,
     Palette,
+    Bell,
 }
 
 pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKind, color: Color32) {
@@ -280,6 +281,30 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKin
         IconKind::Palette => {
             painter.circle_filled(center, r * 0.75, color);
             painter.circle_stroke(center, r * 0.95, Stroke::new(1.5_f32, Color32::WHITE));
+        }
+        IconKind::Bell => {
+            let dome = [
+                Pos2::new(center.x - r * 0.65, center.y + r * 0.42),
+                Pos2::new(center.x - r * 0.48, center.y - r * 0.12),
+                Pos2::new(center.x - r * 0.30, center.y - r * 0.62),
+                Pos2::new(center.x, center.y - r * 0.78),
+                Pos2::new(center.x + r * 0.30, center.y - r * 0.62),
+                Pos2::new(center.x + r * 0.48, center.y - r * 0.12),
+                Pos2::new(center.x + r * 0.65, center.y + r * 0.42),
+            ];
+            painter.add(Shape::line(dome.to_vec(), stroke));
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.75, center.y + r * 0.42),
+                    Pos2::new(center.x + r * 0.75, center.y + r * 0.42),
+                ],
+                stroke,
+            );
+            painter.circle_filled(
+                Pos2::new(center.x, center.y + r * 0.72),
+                (size * 0.095).max(1.6),
+                color,
+            );
         }
     }
 }

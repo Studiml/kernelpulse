@@ -1,0 +1,863 @@
+use crate::android_notif::{AndroidBridge, ClockSample};
+use crate::shell::RootShell;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const BATMON_STATE_FILE: &str = "/data/local/tmp/kernelpulse_batmon.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatMonConfig {
+    pub enabled: bool,
+    pub show_gpu_temp: bool,
+    pub show_cpu_temp: bool,
+    pub auto_reset_unplug: bool,
+    pub interval_secs: u64,
+    pub accent_argb: u32,
+}
+
+impl Default for BatMonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_gpu_temp: true,
+            show_cpu_temp: true,
+            auto_reset_unplug: true,
+            interval_secs: 5,
+            accent_argb: 0xFF00_D2FF,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BatMonSession {
+    pub start_level: i32,
+    pub screen_on_ms: u64,
+    pub screen_off_ms: u64,
+    pub deep_sleep_ms: u64,
+    pub awake_off_ms: u64,
+    pub active_drop_pct: f32,
+    pub idle_drop_pct: f32,
+    pub active_mah_est: f32,
+    pub idle_mah_est: f32,
+    pub discharge_ma_sum: f64,
+    pub discharge_ma_samples: u64,
+    pub charge_ma_sum: f64,
+    pub charge_ma_samples: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatMonSnapshot {
+    pub level: i32,
+    pub status: String,
+    pub is_charging: bool,
+    pub screen_on: bool,
+    /// Signed current in mA: positive (+) = charging (arus masuk), negative (-) = discharging (arus keluar)
+    pub current_ma: f32,
+    pub voltage_mv: f32,
+    pub power_watts: f32,
+    pub capacity_mah: f32,
+    pub battery_temp_c: f32,
+    pub gpu_temp_c: Option<f32>,
+    pub cpu_temp_c: Option<f32>,
+    pub gpu_sensor_name: String,
+    pub cpu_sensor_name: String,
+
+    pub session: BatMonSession,
+    pub active_drain_pct_h: Option<f32>,
+    pub active_drain_is_est: bool,
+    pub idle_drain_pct_h: Option<f32>,
+    pub deep_sleep_pct: Option<f32>,
+    pub est_minutes: Option<u64>,
+    pub avg_current_ma: f32,
+
+    pub notif_title: String,
+    pub notif_compact: String,
+    pub notif_big: String,
+    pub notif_active: bool,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedBatMon {
+    config: BatMonConfig,
+    session: BatMonSession,
+}
+
+struct SharedInner {
+    config: BatMonConfig,
+    snapshot: BatMonSnapshot,
+    reset_requested: bool,
+    config_dirty: bool,
+}
+
+#[derive(Clone)]
+pub struct BatMonHandle {
+    shared: Arc<(Mutex<SharedInner>, Condvar)>,
+}
+
+impl BatMonHandle {
+    pub fn start(bridge: Option<Arc<AndroidBridge>>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(SharedInner {
+                config: BatMonConfig::default(),
+                snapshot: BatMonSnapshot {
+                    status: "Memindai...".to_string(),
+                    capacity_mah: 4500.0,
+                    ..Default::default()
+                },
+                reset_requested: false,
+                config_dirty: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let worker_shared = Arc::clone(&shared);
+        thread::spawn(move || {
+            run_batmon_loop(worker_shared, bridge);
+        });
+
+        Self { shared }
+    }
+
+    pub fn snapshot_and_config(&self) -> (BatMonSnapshot, BatMonConfig) {
+        let lock = self.shared.0.lock().unwrap();
+        (lock.snapshot.clone(), lock.config.clone())
+    }
+
+    pub fn update_config<F: FnOnce(&mut BatMonConfig)>(&self, f: F) {
+        {
+            let mut lock = self.shared.0.lock().unwrap();
+            f(&mut lock.config);
+            lock.config_dirty = true;
+        }
+        self.shared.1.notify_all();
+    }
+
+    pub fn request_reset(&self) {
+        {
+            let mut lock = self.shared.0.lock().unwrap();
+            lock.reset_requested = true;
+        }
+        self.shared.1.notify_all();
+    }
+}
+
+struct SensorPaths {
+    gpu_temp_path: Option<String>,
+    gpu_sensor_name: String,
+    cpu_temp_path: Option<String>,
+    cpu_sensor_name: String,
+    backlight_path: Option<String>,
+    capacity_mah: f32,
+}
+
+struct RawSample {
+    level: i32,
+    status: String,
+    temp_c: f32,
+    voltage_mv: f32,
+    signed_ma: f32,
+    gpu_temp_c: Option<f32>,
+    cpu_temp_c: Option<f32>,
+    fallback_screen_on: Option<bool>,
+}
+
+fn run_batmon_loop(
+    shared: Arc<(Mutex<SharedInner>, Condvar)>,
+    bridge: Option<Arc<AndroidBridge>>,
+) {
+    let mut shell = RootShell::new();
+
+    // Auto-grant POST_NOTIFICATIONS (Android 13+) & Doze whitelist when rooted
+    if shell.is_rooted {
+        let _ = shell.exec(
+            "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null; \
+             dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null",
+        );
+    }
+
+    // Load persisted config + session if present
+    let loaded = load_persisted(&mut shell);
+    let paths = discover_sensors(&mut shell);
+
+    let mut session = loaded
+        .as_ref()
+        .map(|p| p.session.clone())
+        .unwrap_or_default();
+
+    {
+        let mut lock = shared.0.lock().unwrap();
+        if let Some(p) = loaded {
+            lock.config = p.config;
+        }
+        lock.snapshot.capacity_mah = paths.capacity_mah;
+        lock.snapshot.gpu_sensor_name = paths.gpu_sensor_name.clone();
+        lock.snapshot.cpu_sensor_name = paths.cpu_sensor_name.clone();
+        lock.snapshot.session = session.clone();
+    }
+
+    let mut prev_clock: Option<ClockSample> = None;
+    let mut prev_level: Option<i32> = None;
+    let mut prev_charging: Option<bool> = None;
+    let mut notif_posted = false;
+    let mut last_saved_level: i32 = -1;
+    let start_instant = Instant::now();
+
+    loop {
+        let (cfg, do_reset, cfg_dirty) = {
+            let mut lock = shared.0.lock().unwrap();
+            let r = lock.reset_requested;
+            let d = lock.config_dirty;
+            lock.reset_requested = false;
+            lock.config_dirty = false;
+            (lock.config.clone(), r, d)
+        };
+
+        let raw = poll_sensors(&mut shell, &paths);
+        let is_charging = raw.status.eq_ignore_ascii_case("Charging");
+
+        let clock = bridge
+            .as_ref()
+            .and_then(|b| b.sample_clock_and_screen())
+            .unwrap_or_else(|| {
+                let wall_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let up_ms = start_instant.elapsed().as_millis() as u64;
+                ClockSample {
+                    screen_on: raw.fallback_screen_on.unwrap_or(true),
+                    elapsed_realtime_ms: wall_ms,
+                    uptime_ms: up_ms,
+                }
+            });
+
+        // Handle explicit reset OR auto-reset on unplug >= 90%
+        let unplugged_full = cfg.auto_reset_unplug
+            && prev_charging == Some(true)
+            && !is_charging
+            && raw.level >= 90;
+
+        if do_reset || unplugged_full || session.start_level == 0 {
+            session = BatMonSession {
+                start_level: raw.level,
+                ..Default::default()
+            };
+        }
+
+        // Accumulate Active / Idle / Deep Sleep deltas
+        if let Some(prev) = prev_clock {
+            let delta_real = clock
+                .elapsed_realtime_ms
+                .saturating_sub(prev.elapsed_realtime_ms)
+                .min(6 * 3_600_000); // sanity cap 6h
+            let delta_up = clock
+                .uptime_ms
+                .saturating_sub(prev.uptime_ms)
+                .min(delta_real);
+            let delta_deep = delta_real.saturating_sub(delta_up);
+
+            let drop_pct = prev_level
+                .map(|pl| if pl > raw.level { (pl - raw.level) as f32 } else { 0.0 })
+                .unwrap_or(0.0);
+
+            if is_charging {
+                let ma = raw.signed_ma.abs();
+                if ma > 10.0 {
+                    session.charge_ma_sum += ma as f64;
+                    session.charge_ma_samples += 1;
+                }
+            } else {
+                let ma = raw.signed_ma.abs();
+                if ma > 5.0 {
+                    session.discharge_ma_sum += ma as f64;
+                    session.discharge_ma_samples += 1;
+                }
+                let mah_step = ma * (delta_up as f32 / 3_600_000.0);
+                if clock.screen_on {
+                    session.screen_on_ms = session.screen_on_ms.saturating_add(delta_real);
+                    session.active_drop_pct += drop_pct;
+                    session.active_mah_est += mah_step;
+                } else {
+                    session.screen_off_ms = session.screen_off_ms.saturating_add(delta_real);
+                    session.deep_sleep_ms = session.deep_sleep_ms.saturating_add(delta_deep);
+                    session.awake_off_ms = session.awake_off_ms.saturating_add(delta_up);
+                    session.idle_drop_pct += drop_pct;
+                    session.idle_mah_est += mah_step;
+                }
+            }
+        }
+
+        prev_clock = Some(clock);
+        prev_level = Some(raw.level);
+        prev_charging = Some(is_charging);
+
+        let snap = build_snapshot(&raw, &paths, &session, &cfg, clock.screen_on, is_charging);
+
+        // Manage silent Android notification
+        let mut last_error: Option<String> = None;
+        if let Some(ref br) = bridge {
+            if cfg.enabled {
+                // Always post on first enable / config change / screen on / status change
+                let should_push = !notif_posted || cfg_dirty || clock.screen_on || do_reset;
+                if should_push {
+                    let sub = if is_charging {
+                        "Charging Monitor"
+                    } else if clock.screen_on {
+                        "Active Monitor"
+                    } else {
+                        "Idle Monitor"
+                    };
+                    match br.post_notification(
+                        &snap.notif_title,
+                        &snap.notif_compact,
+                        &snap.notif_big,
+                        sub,
+                        is_charging,
+                        cfg.accent_argb,
+                    ) {
+                        Ok(()) => notif_posted = true,
+                        Err(e) => last_error = Some(e),
+                    }
+                }
+            } else if notif_posted {
+                br.cancel_notification();
+                notif_posted = false;
+            }
+        }
+
+        // Persist config/session when config changed, reset, or battery % changed
+        if cfg_dirty || do_reset || unplugged_full || raw.level != last_saved_level {
+            save_persisted(&mut shell, &cfg, &session);
+            last_saved_level = raw.level;
+        }
+
+        {
+            let mut lock = shared.0.lock().unwrap();
+            let mut final_snap = snap;
+            final_snap.notif_active = notif_posted;
+            final_snap.last_error = last_error;
+            lock.snapshot = final_snap;
+        }
+
+        // Sleep adaptively: screen ON uses configured interval (default 5s); screen OFF sleeps 30s to preserve Deep Sleep
+        let sleep_secs = if clock.screen_on {
+            if cfg.enabled {
+                cfg.interval_secs.clamp(2, 30)
+            } else {
+                5
+            }
+        } else {
+            30
+        };
+
+        let (lock_mtx, cvar) = &*shared;
+        let guard = lock_mtx.lock().unwrap();
+        let _ = cvar.wait_timeout(guard, Duration::from_secs(sleep_secs));
+    }
+}
+
+fn build_snapshot(
+    raw: &RawSample,
+    paths: &SensorPaths,
+    session: &BatMonSession,
+    cfg: &BatMonConfig,
+    screen_on: bool,
+    is_charging: bool,
+) -> BatMonSnapshot {
+    let cap_mah = paths.capacity_mah.max(1000.0);
+    let power_watts = (raw.signed_ma * raw.voltage_mv) / 1_000_000.0;
+
+    // Active drain (%/jam)
+    let hours_on = session.screen_on_ms as f32 / 3_600_000.0;
+    let (active_drain_pct_h, active_drain_is_est) =
+        if session.screen_on_ms >= 120_000 && session.active_drop_pct >= 1.0 {
+            (Some((session.active_drop_pct / hours_on).clamp(0.1, 99.9)), false)
+        } else if session.screen_on_ms >= 15_000 && session.active_mah_est > 0.5 {
+            let pct_est = (session.active_mah_est / cap_mah) * 100.0;
+            (Some((pct_est / hours_on).clamp(0.1, 99.9)), true)
+        } else if !is_charging && screen_on && raw.signed_ma.abs() > 10.0 {
+            (
+                Some(((raw.signed_ma.abs() / cap_mah) * 100.0).clamp(0.1, 99.9)),
+                true,
+            )
+        } else {
+            (None, true)
+        };
+
+    // Idle drain (%/jam)
+    let hours_off = session.screen_off_ms as f32 / 3_600_000.0;
+    let idle_drain_pct_h = if session.screen_off_ms >= 120_000 {
+        if session.idle_drop_pct >= 0.5 {
+            Some((session.idle_drop_pct / hours_off).clamp(0.0, 50.0))
+        } else if session.idle_mah_est > 0.5 {
+            let pct_est = (session.idle_mah_est / cap_mah) * 100.0;
+            Some((pct_est / hours_off).clamp(0.0, 50.0))
+        } else {
+            Some(0.0)
+        }
+    } else {
+        None
+    };
+
+    // Deep Sleep %
+    let deep_sleep_pct = if session.screen_off_ms >= 10_000 {
+        Some(((session.deep_sleep_ms as f32 / session.screen_off_ms as f32) * 100.0).clamp(0.0, 100.0))
+    } else {
+        None
+    };
+
+    // Average current
+    let avg_current_ma = if is_charging {
+        if session.charge_ma_samples > 0 {
+            (session.charge_ma_sum / session.charge_ma_samples as f64) as f32
+        } else {
+            raw.signed_ma.abs()
+        }
+    } else if session.discharge_ma_samples > 0 {
+        -((session.discharge_ma_sum / session.discharge_ma_samples as f64) as f32)
+    } else {
+        raw.signed_ma
+    };
+
+    // Estimated time remaining / to full
+    let est_minutes = if is_charging {
+        let charge_ma = avg_current_ma.abs().max(raw.signed_ma.abs());
+        if charge_ma > 30.0 && raw.level < 100 {
+            let rem_mah = cap_mah * ((100 - raw.level) as f32 / 100.0);
+            Some(((rem_mah / charge_ma) * 60.0).clamp(1.0, 1440.0) as u64)
+        } else {
+            None
+        }
+    } else {
+        let rate_pct_h = if let Some(a) = active_drain_pct_h {
+            if let Some(i) = idle_drain_pct_h {
+                // Weighted by actual screen on/off ratio in this session
+                let total_ms = (session.screen_on_ms + session.screen_off_ms).max(1) as f32;
+                let on_w = session.screen_on_ms as f32 / total_ms;
+                let off_w = session.screen_off_ms as f32 / total_ms;
+                (a * on_w + i * off_w).max(0.2)
+            } else {
+                a.max(0.5)
+            }
+        } else if avg_current_ma.abs() > 15.0 {
+            ((avg_current_ma.abs() / cap_mah) * 100.0).max(0.3)
+        } else {
+            0.0
+        };
+        if rate_pct_h > 0.1 && raw.level > 0 {
+            Some(((raw.level as f32 / rate_pct_h) * 60.0).clamp(1.0, 9999.0) as u64)
+        } else {
+            None
+        }
+    };
+
+    // Format Notification Title (Row 1 — compact, scannable)
+    let ma_str = if raw.signed_ma >= 0.0 {
+        format!("+{:.0} mA", raw.signed_ma)
+    } else {
+        format!("{:.0} mA", raw.signed_ma)
+    };
+    let watt_abs = power_watts.abs();
+    let mut temp_parts = vec![format!("Bat {:.1}°C", raw.temp_c)];
+    if cfg.show_gpu_temp {
+        if let Some(gt) = raw.gpu_temp_c {
+            temp_parts.push(format!("GPU {:.0}°C", gt));
+        }
+    } else if cfg.show_cpu_temp {
+        if let Some(ct) = raw.cpu_temp_c {
+            temp_parts.push(format!("CPU {:.0}°C", ct));
+        }
+    }
+
+    let notif_title = if is_charging {
+        format!(
+            "⚡ {}% ({} · {:.1}W) · {}",
+            raw.level,
+            ma_str,
+            watt_abs,
+            temp_parts.join(" · ")
+        )
+    } else {
+        format!(
+            "{}% ({} · {:.1}W) · {}",
+            raw.level,
+            ma_str,
+            watt_abs,
+            temp_parts.join(" · ")
+        )
+    };
+
+    // Format Compact Subtitle (Row 2 when collapsed)
+    let act_short = match active_drain_pct_h {
+        Some(v) if active_drain_is_est => format!("~{:.1}%/j", v),
+        Some(v) => format!("{:.1}%/j", v),
+        None => "--".to_string(),
+    };
+    let idle_short = match idle_drain_pct_h {
+        Some(v) => format!("{:.1}%/j", v),
+        None => "--".to_string(),
+    };
+    let ds_short = match deep_sleep_pct {
+        Some(v) => format!("{:.0}%", v),
+        None => "--".to_string(),
+    };
+
+    let notif_compact = if is_charging {
+        let est_str = est_minutes
+            .map(|m| format!("Penuh ~{}", format_duration_min(m)))
+            .unwrap_or_else(|| "Mengisi daya".to_string());
+        format!("{} · {:.0} mV · Rata2 +{:.0} mA", est_str, raw.voltage_mv, avg_current_ma.abs())
+    } else {
+        format!(
+            "Aktif {} · Idle {} · Deep Sleep {}",
+            act_short, idle_short, ds_short
+        )
+    };
+
+    // Format Expanded BigTextStyle (FKM-style complete telemetry!)
+    let arus_label = if is_charging {
+        format!(
+            "Arus Masuk: +{} mA (+{:.2} W) · {:.0} mV (Rata2 +{:.0} mA)",
+            raw.signed_ma.abs() as i32,
+            watt_abs,
+            raw.voltage_mv,
+            avg_current_ma.abs()
+        )
+    } else {
+        format!(
+            "Arus Keluar: -{} mA (-{:.2} W) · {:.0} mV (Rata2 -{:.0} mA)",
+            raw.signed_ma.abs() as i32,
+            watt_abs,
+            raw.voltage_mv,
+            avg_current_ma.abs()
+        )
+    };
+
+    let mut all_temps = vec![format!("Bat {:.1}°C", raw.temp_c)];
+    if cfg.show_gpu_temp {
+        if let Some(gt) = raw.gpu_temp_c {
+            all_temps.push(format!("GPU {:.1}°C", gt));
+        }
+    }
+    if cfg.show_cpu_temp {
+        if let Some(ct) = raw.cpu_temp_c {
+            all_temps.push(format!("CPU {:.1}°C", ct));
+        }
+    }
+    let suhu_line = format!("Suhu: {}", all_temps.join(" · "));
+
+    let sot_line = format!(
+        "Aktif (SoT): {} · -{:.0}% ({})",
+        format_duration_ms(session.screen_on_ms),
+        session.active_drop_pct,
+        act_short
+    );
+    let idle_line = format!(
+        "Idle (Screen Off): {} · -{:.0}% ({})",
+        format_duration_ms(session.screen_off_ms),
+        session.idle_drop_pct,
+        idle_short
+    );
+    let ds_line = format!(
+        "Deep Sleep: {} ({}) · Awake Off: {}",
+        format_duration_ms(session.deep_sleep_ms),
+        ds_short,
+        format_duration_ms(session.awake_off_ms)
+    );
+    let est_line = if is_charging {
+        match est_minutes {
+            Some(m) => format!("Estimasi Penuh: ~{} (kapasitas {:.0} mAh)", format_duration_min(m), cap_mah),
+            None => format!("Status: {} (kapasitas {:.0} mAh)", raw.status, cap_mah),
+        }
+    } else {
+        match est_minutes {
+            Some(m) => format!("Estimasi Sisa: ~{} (kapasitas {:.0} mAh)", format_duration_min(m), cap_mah),
+            None => format!("Status: {} (kapasitas {:.0} mAh)", raw.status, cap_mah),
+        }
+    };
+
+    let notif_big = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        arus_label, suhu_line, sot_line, idle_line, ds_line, est_line
+    );
+
+    BatMonSnapshot {
+        level: raw.level,
+        status: raw.status.clone(),
+        is_charging,
+        screen_on,
+        current_ma: raw.signed_ma,
+        voltage_mv: raw.voltage_mv,
+        power_watts,
+        capacity_mah: cap_mah,
+        battery_temp_c: raw.temp_c,
+        gpu_temp_c: raw.gpu_temp_c,
+        cpu_temp_c: raw.cpu_temp_c,
+        gpu_sensor_name: paths.gpu_sensor_name.clone(),
+        cpu_sensor_name: paths.cpu_sensor_name.clone(),
+        session: session.clone(),
+        active_drain_pct_h,
+        active_drain_is_est,
+        idle_drain_pct_h,
+        deep_sleep_pct,
+        est_minutes,
+        avg_current_ma,
+        notif_title,
+        notif_compact,
+        notif_big,
+        notif_active: false,
+        last_error: None,
+    }
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{}j {}m", hours, mins)
+    } else if mins > 0 {
+        format!("{}m {}d", mins, secs)
+    } else {
+        format!("{}d", secs)
+    }
+}
+
+pub fn format_duration_min(total_min: u64) -> String {
+    let h = total_min / 60;
+    let m = total_min % 60;
+    if h > 0 {
+        format!("{}j {}m", h, m)
+    } else {
+        format!("{}m", m)
+    }
+}
+
+fn normalize_temp(raw: f32) -> Option<f32> {
+    let t = if raw > 1000.0 {
+        raw / 1000.0
+    } else if raw > 150.0 {
+        raw / 10.0
+    } else {
+        raw
+    };
+    if (5.0..=125.0).contains(&t) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn discover_sensors(shell: &mut RootShell) -> SensorPaths {
+    let script = r#"
+echo "===CAP==="
+_c=""
+for _p in /sys/class/power_supply/battery/charge_full /sys/class/power_supply/battery/charge_full_design /sys/class/power_supply/bms/charge_full; do
+  if [ -r "$_p" ]; then
+    IFS= read -r _c < "$_p" 2>/dev/null
+    [ -n "$_c" ] && [ "$_c" != "0" ] && break
+  fi
+done
+echo "$_c"
+
+echo "===KGSL==="
+if [ -r /sys/class/kgsl/kgsl-3d0/temp ]; then
+  IFS= read -r _kt < /sys/class/kgsl/kgsl-3d0/temp 2>/dev/null
+  echo "/sys/class/kgsl/kgsl-3d0/temp|$_kt"
+fi
+
+echo "===THERM==="
+for _z in /sys/class/thermal/thermal_zone*; do
+  [ -r "$_z/temp" ] || continue
+  IFS= read -r _ty < "$_z/type" 2>/dev/null
+  IFS= read -r _tv < "$_z/temp" 2>/dev/null
+  [ -n "$_ty" ] && [ -n "$_tv" ] && echo "$_z/temp|$_ty|$_tv"
+done
+
+echo "===BL==="
+for _b in /sys/class/backlight/*/brightness /sys/class/leds/lcd-backlight/brightness; do
+  if [ -r "$_b" ]; then
+    echo "$_b"
+    break
+  fi
+done
+"#;
+
+    let out = shell.exec(script).stdout;
+    let mut section = "";
+    let mut capacity_mah = 4500.0_f32;
+    let mut gpu_temp_path: Option<String> = None;
+    let mut gpu_sensor_name = "GPU".to_string();
+    let mut cpu_temp_path: Option<String> = None;
+    let mut cpu_sensor_name = "CPU".to_string();
+    let mut backlight_path: Option<String> = None;
+
+    for raw_line in out.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("===") && line.ends_with("===") {
+            section = line;
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        match section {
+            "===CAP===" => {
+                if let Ok(v) = line.parse::<f32>() {
+                    let mah = if v > 50_000.0 { v / 1000.0 } else { v };
+                    if (1500.0..=15000.0).contains(&mah) {
+                        capacity_mah = mah;
+                    }
+                }
+            }
+            "===KGSL===" => {
+                let mut sp = line.split('|');
+                let p = sp.next().unwrap_or("");
+                let tv = sp.next().unwrap_or("").parse::<f32>().unwrap_or(0.0);
+                if !p.is_empty() && normalize_temp(tv).is_some() {
+                    gpu_temp_path = Some(p.to_string());
+                    gpu_sensor_name = "Adreno KGSL".to_string();
+                }
+            }
+            "===THERM===" => {
+                let mut sp = line.split('|');
+                let path = sp.next().unwrap_or("");
+                let name = sp.next().unwrap_or("");
+                let tv = sp.next().unwrap_or("").parse::<f32>().unwrap_or(0.0);
+                if path.is_empty() || normalize_temp(tv).is_none() {
+                    continue;
+                }
+                let lower = name.to_ascii_lowercase();
+
+                if gpu_temp_path.is_none()
+                    && (lower.contains("gpuss")
+                        || lower.contains("gpu")
+                        || lower.contains("mali")
+                        || lower.contains("adreno")
+                        || lower.contains("g3d")
+                        || lower.contains("kgsl"))
+                {
+                    gpu_temp_path = Some(path.to_string());
+                    gpu_sensor_name = name.to_string();
+                }
+
+                if cpu_temp_path.is_none()
+                    && (lower.contains("cpu-0-0")
+                        || lower.contains("cpu0")
+                        || lower.contains("mtktscpu")
+                        || lower.contains("cpu-1-0")
+                        || lower.contains("cpuss")
+                        || lower.contains("tsens_tz_sensor")
+                        || lower.contains("soc")
+                        || lower.contains("cpu"))
+                {
+                    cpu_temp_path = Some(path.to_string());
+                    cpu_sensor_name = name.to_string();
+                }
+            }
+            "===BL===" => {
+                if backlight_path.is_none() {
+                    backlight_path = Some(line.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    SensorPaths {
+        gpu_temp_path,
+        gpu_sensor_name,
+        cpu_temp_path,
+        cpu_sensor_name,
+        backlight_path,
+        capacity_mah,
+    }
+}
+
+fn poll_sensors(shell: &mut RootShell, paths: &SensorPaths) -> RawSample {
+    let mut script = String::with_capacity(512);
+    script.push_str(
+        "_l=0; _s=Unknown; _t=0; _v=0; _i=0; _gt=''; _ct=''; _bl=''; \
+         [ -r /sys/class/power_supply/battery/capacity ] && IFS= read -r _l < /sys/class/power_supply/battery/capacity; \
+         [ -r /sys/class/power_supply/battery/status ] && IFS= read -r _s < /sys/class/power_supply/battery/status; \
+         [ -r /sys/class/power_supply/battery/temp ] && IFS= read -r _t < /sys/class/power_supply/battery/temp; \
+         [ -r /sys/class/power_supply/battery/voltage_now ] && IFS= read -r _v < /sys/class/power_supply/battery/voltage_now; \
+         [ -r /sys/class/power_supply/battery/current_now ] && IFS= read -r _i < /sys/class/power_supply/battery/current_now;",
+    );
+    if let Some(ref gp) = paths.gpu_temp_path {
+        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _gt < '{}';", gp, gp));
+    }
+    if let Some(ref cp) = paths.cpu_temp_path {
+        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _ct < '{}';", cp, cp));
+    }
+    if let Some(ref bp) = paths.backlight_path {
+        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _bl < '{}';", bp, bp));
+    }
+    script.push_str(" echo \"$_l|$_s|$_t|$_v|$_i|$_gt|$_ct|$_bl\"");
+
+    let out = shell.exec(&script).stdout;
+    let line = out.lines().next().unwrap_or("").trim();
+    let mut sp = line.split('|');
+    let level = sp.next().unwrap_or("0").trim().parse::<i32>().unwrap_or(0);
+    let status = sp.next().unwrap_or("Unknown").trim().to_string();
+    let raw_t = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let raw_v = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let raw_i = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let raw_gt = sp.next().unwrap_or("").trim().parse::<f32>().ok();
+    let raw_ct = sp.next().unwrap_or("").trim().parse::<f32>().ok();
+    let raw_bl = sp.next().unwrap_or("").trim().parse::<i32>().ok();
+
+    let temp_c = if raw_t > 100.0 { raw_t / 10.0 } else { raw_t };
+    let voltage_mv = if raw_v > 10_000.0 { raw_v / 1000.0 } else { raw_v };
+    let abs_ma = if raw_i.abs() > 20_000.0 {
+        raw_i.abs() / 1000.0
+    } else {
+        raw_i.abs()
+    };
+
+    // Normalize sign cleanly regardless of OEM polarity:
+    // Charging => +mA (Arus Masuk), Discharging/Not charging => -mA (Arus Keluar)
+    let signed_ma = if status.eq_ignore_ascii_case("Charging") {
+        abs_ma
+    } else if status.eq_ignore_ascii_case("Full") {
+        if abs_ma < 10.0 { 0.0 } else { abs_ma }
+    } else {
+        -abs_ma
+    };
+
+    RawSample {
+        level,
+        status,
+        temp_c,
+        voltage_mv,
+        signed_ma,
+        gpu_temp_c: raw_gt.and_then(normalize_temp),
+        cpu_temp_c: raw_ct.and_then(normalize_temp),
+        fallback_screen_on: raw_bl.map(|b| b > 0),
+    }
+}
+
+fn load_persisted(shell: &mut RootShell) -> Option<PersistedBatMon> {
+    let raw = shell
+        .exec(&format!("cat '{}' 2>/dev/null", BATMON_STATE_FILE))
+        .stdout;
+    serde_json::from_str(raw.trim()).ok()
+}
+
+fn save_persisted(shell: &mut RootShell, config: &BatMonConfig, session: &BatMonSession) {
+    let data = PersistedBatMon {
+        config: config.clone(),
+        session: session.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&data) {
+        let escaped = json.replace('\'', "'\\''");
+        let _ = shell.exec(&format!(
+            "printf '%s' '{}' > '{}' 2>/dev/null",
+            escaped, BATMON_STATE_FILE
+        ));
+    }
+}
