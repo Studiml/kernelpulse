@@ -44,7 +44,7 @@ impl SuSession {
 
         let mut output = String::new();
         let mut line = String::new();
-        let mut exit_code: i32 = 0;
+        let mut exit_code: i32;
 
         loop {
             line.clear();
