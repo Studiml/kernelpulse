@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout kode
@@ -47,9 +49,14 @@ jobs:
           export ANDROID_NDK_ROOT=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
           cargo apk build --release
 
-      - name: Upload APK Siap Instal
-        uses: actions/upload-artifact@v4
-        with:
-          name: KernelPulse-Rust-APK
-          path: target/release/apk/*.apk
-          retention-days: 14
+      - name: Publikasikan APK ke GitHub Pre-Release (Permanen)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v2.0-build-${{ github.run_number }}"
+          gh release create "$TAG" target/release/apk/*.apk \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "KernelPulse Rust $TAG" \
+            --notes "Build otomatis dari commit ${{ github.sha }}" \
+            --prerelease
