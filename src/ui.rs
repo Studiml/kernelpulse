@@ -74,25 +74,25 @@ pub fn apply_theme(ctx: &egui::Context, pal: &Palette) {
     visuals.extreme_bg_color = Color32::from_rgb(8, 10, 14);
     visuals.faint_bg_color = pal.surface_hi;
     visuals.selection.bg_fill = pal.accent.gamma_multiply(0.28);
-    visuals.selection.stroke = Stroke::new(1.0, pal.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.override_text_color = Some(pal.text);
 
     visuals.widgets.noninteractive.bg_fill = pal.surface;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.noninteractive.rounding = Rounding::same(12.0);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
 
     visuals.widgets.inactive.bg_fill = pal.surface_hi;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.widgets.inactive.rounding = Rounding::same(10.0);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
 
     visuals.widgets.hovered.bg_fill = pal.accent.gamma_multiply(0.20);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
     visuals.widgets.hovered.rounding = Rounding::same(10.0);
 
     visuals.widgets.active.bg_fill = pal.accent.gamma_multiply(0.35);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2, pal.accent);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, pal.accent);
     visuals.widgets.active.rounding = Rounding::same(10.0);
 
     ctx.set_visuals(visuals);
@@ -279,7 +279,7 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKin
         }
         IconKind::Palette => {
             painter.circle_filled(center, r * 0.75, color);
-            painter.circle_stroke(center, r * 0.95, Stroke::new(1.5, Color32::WHITE));
+            painter.circle_stroke(center, r * 0.95, Stroke::new(1.5_f32, Color32::WHITE));
         }
     }
 }
@@ -287,7 +287,7 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, kind: IconKin
 pub fn card(ui: &mut Ui, pal: &Palette, add_contents: impl FnOnce(&mut Ui)) {
     Frame::none()
         .fill(pal.surface)
-        .stroke(Stroke::new(1.0, pal.border))
+        .stroke(Stroke::new(1.0_f32, pal.border))
         .rounding(Rounding::same(16.0))
         .inner_margin(Margin::symmetric(14.0, 12.0))
         .show(ui, |ui| {
@@ -324,7 +324,7 @@ pub fn material_switch(ui: &mut Ui, on: bool, accent: Color32, pal: &Palette) ->
         let r = rect.height() * 0.5;
         ui.painter().rect_filled(rect, Rounding::same(r), track_color);
         ui.painter()
-            .rect_stroke(rect, Rounding::same(r), Stroke::new(1.2, border_color));
+            .rect_stroke(rect, Rounding::same(r), Stroke::new(1.2_f32, border_color));
 
         let cx = if on {
             rect.max.x - r
@@ -358,7 +358,7 @@ pub fn setting_row(
         };
         ui.painter().rect_filled(rect, Rounding::same(12.0), bg);
         ui.painter()
-            .rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0, pal.border));
+            .rect_stroke(rect, Rounding::same(12.0), Stroke::new(1.0_f32, pal.border));
 
         let left_x = rect.min.x + 12.0;
         if subtitle.is_empty() {
@@ -401,7 +401,7 @@ pub fn setting_row(
         ui.painter().rect_stroke(
             pill_rect,
             Rounding::same(8.0),
-            Stroke::new(1.0, pal.accent.gamma_multiply(0.45)),
+            Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.45)),
         );
         ui.painter().galley(
             Pos2::new(
@@ -460,14 +460,14 @@ pub fn sparkline(
     ui.painter()
         .rect_filled(rect, Rounding::same(10.0), Color32::from_rgb(10, 13, 18));
     ui.painter()
-        .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0, pal.border));
+        .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, pal.border));
 
     // Subtle horizontal guide lines
     for i in 1..3 {
         let y = rect.min.y + rect.height() * (i as f32 / 3.0);
         ui.painter().line_segment(
             [Pos2::new(rect.min.x + 4.0, y), Pos2::new(rect.max.x - 4.0, y)],
-            Stroke::new(0.6, pal.border.gamma_multiply(0.6)),
+            Stroke::new(0.6_f32, pal.border.gamma_multiply(0.6)),
         );
     }
 
@@ -498,12 +498,12 @@ pub fn sparkline(
             .add(Shape::convex_polygon(vec![p0, p1, b1, b0], fill_col, Stroke::NONE));
     }
 
-    ui.painter().add(Shape::line(pts.clone(), Stroke::new(2.0, color)));
+    ui.painter().add(Shape::line(pts.clone(), Stroke::new(2.0_f32, color)));
 
     if let Some(&last) = pts.last() {
         ui.painter().circle_filled(last, 3.6, color);
         ui.painter()
-            .circle_stroke(last, 5.5, Stroke::new(1.2, color.gamma_multiply(0.45)));
+            .circle_stroke(last, 5.5, Stroke::new(1.2_f32, color.gamma_multiply(0.45)));
     }
 }
 
@@ -517,7 +517,7 @@ pub fn stat_box(
 ) {
     Frame::none()
         .fill(pal.surface_hi)
-        .stroke(Stroke::new(1.0, pal.border))
+        .stroke(Stroke::new(1.0_f32, pal.border))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(10.0, 8.0))
         .show(ui, |ui| {
@@ -543,9 +543,9 @@ pub fn pill_button(
         pal.surface_hi
     };
     let stroke = if selected {
-        Stroke::new(1.2, accent)
+        Stroke::new(1.2_f32, accent)
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
     let txt_col = if selected { accent } else { pal.text };
     let btn = egui::Button::new(egui::RichText::new(text).size(12.5).color(txt_col))

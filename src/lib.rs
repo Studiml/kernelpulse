@@ -493,16 +493,22 @@ impl KernelPulseApp {
                     self.handle_actions(ctx, vec![UiAction::ApplyKcal]);
                 }
                 UiAction::ToggleWakelock(idx, block) => {
-                    if let Some(wl) = self.snap.wakelocks.get_mut(idx) {
+                    let info = self
+                        .snap
+                        .wakelocks
+                        .get(idx)
+                        .map(|wl| (wl.path.clone(), wl.name.clone()));
+                    if let Some((p, wl_name)) = info {
                         let val = if block { "N" } else { "Y" };
-                        let p = wl.path.clone();
                         if self.shell.write_file(&p, val) {
-                            wl.blocked = block;
+                            if let Some(wl) = self.snap.wakelocks.get_mut(idx) {
+                                wl.blocked = block;
+                            }
                             self.applied_tweaks.insert(p, val.to_string());
                             self.show_toast(
                                 format!(
                                     "{}: {}",
-                                    wl.name,
+                                    wl_name,
                                     if block { "Diblokir" } else { "Normal" }
                                 ),
                                 true,
@@ -648,7 +654,7 @@ impl KernelPulseApp {
                         top: top_inset,
                         bottom: 10.0,
                     })
-                    .stroke(Stroke::new(1.0, pal.border.gamma_multiply(0.55))),
+                    .stroke(Stroke::new(1.0_f32, pal.border.gamma_multiply(0.55))),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -706,7 +712,7 @@ impl KernelPulseApp {
                         };
                         Frame::none()
                             .fill(badge_col.gamma_multiply(0.16))
-                            .stroke(Stroke::new(1.0, badge_col.gamma_multiply(0.55)))
+                            .stroke(Stroke::new(1.0_f32, badge_col.gamma_multiply(0.55)))
                             .rounding(Rounding::same(8.0))
                             .inner_margin(Margin::symmetric(8.0, 4.0))
                             .show(ui, |ui| {
@@ -728,7 +734,7 @@ impl KernelPulseApp {
             .frame(
                 Frame::none()
                     .fill(Color32::from_rgb(9, 11, 16))
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin {
                         left: 6.0,
                         right: 6.0,
@@ -1336,7 +1342,7 @@ impl KernelPulseApp {
                     let txt = if active { "AKTIF" } else { "MATI" };
                     Frame::none()
                         .fill(col.gamma_multiply(0.16))
-                        .stroke(Stroke::new(1.0, col.gamma_multiply(0.5)))
+                        .stroke(Stroke::new(1.0_f32, col.gamma_multiply(0.5)))
                         .rounding(Rounding::same(8.0))
                         .inner_margin(Margin::symmetric(8.0, 3.0))
                         .show(ui, |ui| {
@@ -1610,7 +1616,7 @@ impl KernelPulseApp {
                     egui::RichText::new("Hapus Script Boot").color(pal.danger),
                 )
                 .fill(pal.danger.gamma_multiply(0.14))
-                .stroke(Stroke::new(1.0, pal.danger.gamma_multiply(0.5)))
+                .stroke(Stroke::new(1.0_f32, pal.danger.gamma_multiply(0.5)))
                 .rounding(Rounding::same(10.0))
                 .min_size(Vec2::new(cols[1].available_width(), 38.0));
                 if cols[1].add(del_btn).clicked() {
@@ -1657,7 +1663,7 @@ impl KernelPulseApp {
                 ui.add_space(8.0);
                 Frame::none()
                     .fill(Color32::from_rgb(8, 10, 14))
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin::same(8.0))
                     .show(ui, |ui| {
@@ -1791,7 +1797,7 @@ impl KernelPulseApp {
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.2, pal.border))
+                    .stroke(Stroke::new(1.2_f32, pal.border))
                     .rounding(Rounding::same(20.0))
                     .inner_margin(Margin::symmetric(16.0, 14.0))
                     .show(ui, |ui| {
@@ -1832,9 +1838,9 @@ impl KernelPulseApp {
                                         pal.surface_hi
                                     };
                                     let stroke = if selected {
-                                        Stroke::new(1.2, pal.accent)
+                                        Stroke::new(1.2_f32, pal.accent)
                                     } else {
-                                        Stroke::new(1.0, pal.border)
+                                        Stroke::new(1.0_f32, pal.border)
                                     };
                                     let txt_col = if selected { pal.accent } else { pal.text };
                                     let btn = egui::Button::new(
@@ -1913,7 +1919,7 @@ impl KernelPulseApp {
             .show(ctx, |ui| {
                 Frame::none()
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.2, pal.border))
+                    .stroke(Stroke::new(1.2_f32, pal.border))
                     .rounding(Rounding::same(18.0))
                     .inner_margin(Margin::symmetric(14.0, 12.0))
                     .show(ui, |ui| {
@@ -2015,7 +2021,7 @@ impl KernelPulseApp {
                                     ui.painter().rect_stroke(
                                         rect,
                                         Rounding::same(10.0),
-                                        Stroke::new(0.8, pal.border),
+                                        Stroke::new(0.8_f32, pal.border),
                                     );
 
                                     let icon_pos = Pos2::new(rect.min.x + 20.0, rect.center().y);
@@ -2093,7 +2099,7 @@ impl KernelPulseApp {
                 .show(ctx, |ui| {
                     Frame::none()
                         .fill(Color32::from_rgb(18, 22, 30))
-                        .stroke(Stroke::new(1.2, col))
+                        .stroke(Stroke::new(1.2_f32, col))
                         .rounding(Rounding::same(12.0))
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .show(ui, |ui| {
