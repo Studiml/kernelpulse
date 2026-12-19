@@ -53,10 +53,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v3.0-build-${{ github.run_number }}"
+          TAG="v3.2-build-${{ github.run_number }}"
           gh release create "$TAG" target/release/apk/*.apk \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "KernelPulse Rust $TAG" \
-            --notes "KernelPulse v3 (FKM AMOLED UI + Live ZRAM + Root File Picker) - commit ${{ github.sha }}" \
+            --notes "KernelPulse v3.2 (Notifikasi Monitor Baterai Senyap ala FKM + Suhu GPU/CPU + Active/Idle/Deep Sleep Drain) - commit ${{ github.sha }}" \
             --prerelease
