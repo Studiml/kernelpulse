@@ -1,233 +1,273 @@
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
 
-const END_MARKER: &str = "__KP_CMD_END__:";
-const ITEM_MARKER: &str = "__KP_ITEM__:";
-
-struct SuSession {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+#[derive(Clone, Debug)]
+pub struct ShellResult {
+    pub stdout: String,
+    pub exit_code: i32,
 }
 
-impl SuSession {
-    fn spawn() -> Result<Self, String> {
-        let mut child = Command::new("su")
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+pub struct RootShell {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    pub is_rooted: bool,
+    pub provider: String,
+    seq: u64,
+}
+
+impl RootShell {
+    pub fn new() -> Self {
+        let mut s = Self {
+            child: None,
+            stdin: None,
+            stdout: None,
+            is_rooted: false,
+            provider: "No Root".to_string(),
+            seq: 0,
+        };
+        s.init();
+        s
+    }
+
+    pub fn init(&mut self) {
+        self.close();
+        if self.spawn_shell("su") {
+            let check = self.exec_inner("id -u; su -v 2>/dev/null || echo su");
+            let mut lines = check.stdout.lines();
+            let uid = lines.next().unwrap_or("").trim();
+            let ver = lines.next().unwrap_or("su").trim();
+            if uid == "0" {
+                self.is_rooted = true;
+                self.provider = if ver.is_empty() {
+                    "Root (su)".to_string()
+                } else {
+                    ver.chars().take(24).collect()
+                };
+                return;
+            }
+            self.close();
+        }
+        // Fallback to non-root shell (read-only mode)
+        self.is_rooted = false;
+        self.provider = "Read-Only (No Root)".to_string();
+        let _ = self.spawn_shell("sh");
+    }
+
+    fn spawn_shell(&mut self, bin: &str) -> bool {
+        let spawned = Command::new(bin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Gagal membuka sesi su: {}", e))?;
-
-        let stdin = child.stdin.take().ok_or("Tidak ada stdin su")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("Tidak ada stdout su")?);
-
-        Ok(Self {
-            child,
-            stdin,
-            stdout,
-        })
-    }
-
-    fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    fn run(&mut self, cmd: &str) -> Result<String, String> {
-        let wrapped = format!("( {} ) 2>&1\necho \"{}{}\"\n", cmd, END_MARKER, "$?");
-        self.stdin
-            .write_all(wrapped.as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("Pipe su terputus: {}", e))?;
-
-        let mut output = String::new();
-        let mut line = String::new();
-        let mut exit_code: i32;
-
-        loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .map_err(|e| format!("Gagal membaca stdout su: {}", e))?;
-            if n == 0 {
-                return Err("Sesi su ditutup oleh sistem".into());
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take().map(BufReader::new);
+                if stdin.is_some() && stdout.is_some() {
+                    self.child = Some(child);
+                    self.stdin = stdin;
+                    self.stdout = stdout;
+                    true
+                } else {
+                    let _ = child.kill();
+                    false
+                }
             }
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-            if let Some(code_str) = trimmed.strip_prefix(END_MARKER) {
-                exit_code = code_str.trim().parse().unwrap_or(1);
-                break;
-            }
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            output.push_str(trimmed);
+            Err(_) => false,
         }
+    }
 
-        if exit_code == 0 {
-            Ok(output)
+    fn close(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn exec_inner(&mut self, cmd: &str) -> ShellResult {
+        self.seq = self.seq.wrapping_add(1);
+        let marker = format!("__KP_END_{}__:", self.seq);
+
+        let write_ok = if let Some(ref mut stdin) = self.stdin {
+            let full = format!("{}\nprintf '\\n{}$?\\n'\n", cmd, marker);
+            stdin.write_all(full.as_bytes()).is_ok() && stdin.flush().is_ok()
         } else {
-            Err(if output.is_empty() {
-                format!("Exit code {}", exit_code)
-            } else {
-                output
-            })
+            false
+        };
+
+        if !write_ok {
+            return ShellResult {
+                stdout: String::new(),
+                exit_code: -1,
+            };
+        }
+
+        let mut out = String::new();
+        let mut exit_code: i32 = -1;
+
+        if let Some(ref mut reader) = self.stdout {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if let Some(pos) = line.find(&marker) {
+                            if pos > 0 {
+                                out.push_str(&line[..pos]);
+                            }
+                            let code_part = &line[pos + marker.len()..];
+                            exit_code = code_part.trim().parse::<i32>().unwrap_or(1);
+                            break;
+                        } else {
+                            out.push_str(&line);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        ShellResult {
+            stdout: out.trim_end_matches(&['\n', '\r'][..]).to_string(),
+            exit_code,
         }
     }
-}
 
-static SESSION: OnceLock<Mutex<Option<SuSession>>> = OnceLock::new();
-
-pub struct RootShell;
-
-impl RootShell {
-    /// Menjalankan perintah cepat melalui 1 sesi root persisten (tanpa spawn `su` berulang)
-    pub fn fast_run(cmd: &str) -> Result<String, String> {
-        let mutex = SESSION.get_or_init(|| Mutex::new(None));
-        let mut guard = mutex.lock().map_err(|_| "Lock root shell rusak".to_string())?;
-
-        let needs_spawn = match guard.as_mut() {
-            Some(s) => !s.is_alive(),
-            None => true,
-        };
-        if needs_spawn {
-            *guard = Some(SuSession::spawn()?);
+    pub fn exec(&mut self, cmd: &str) -> ShellResult {
+        if self.stdin.is_none() {
+            self.init();
         }
-
-        let res = guard.as_mut().unwrap().run(cmd);
-        if res.is_err() {
-            let dead = guard.as_mut().map(|s| !s.is_alive()).unwrap_or(false);
-            if dead {
-                *guard = None;
-            }
+        let res = self.exec_inner(cmd);
+        if res.exit_code == -1 && res.stdout.is_empty() {
+            // Attempt one clean respawn if shell pipe broke
+            self.init();
+            return self.exec_inner(cmd);
         }
         res
     }
 
-    /// Menjalankan perintah berat atau script bebas secara terisolasi agar tidak memblokir sensor
-    pub fn exec_isolated(cmd: &str) -> Result<String, String> {
-        let out = Command::new("su")
-            .arg("-c")
-            .arg(cmd)
-            .output()
-            .map_err(|e| format!("Gagal memanggil su: {}", e))?;
+    pub fn exec_with_stderr(&mut self, cmd: &str) -> ShellResult {
+        let wrapped = format!("({}) 2>&1", cmd);
+        self.exec(&wrapped)
+    }
 
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if out.status.success() {
-            if stderr.is_empty() {
-                Ok(stdout)
-            } else if stdout.is_empty() {
-                Ok(stderr)
-            } else {
-                Ok(format!("{}\n{}", stdout, stderr))
-            }
+    pub fn read_file(&mut self, path: &str) -> Option<String> {
+        let esc = shell_escape(path);
+        let res = self.exec(&format!("cat {} 2>/dev/null", esc));
+        if res.exit_code == 0 {
+            Some(res.stdout.trim().to_string())
         } else {
-            Err(if stderr.is_empty() { stdout } else { stderr })
+            None
         }
     }
 
-    pub fn has_root() -> bool {
-        Self::fast_run("id")
-            .map(|s| s.contains("uid=0"))
-            .unwrap_or(false)
-    }
-
-    pub fn exists(path: &str) -> bool {
-        let safe = path.replace('"', "\\\"");
-        Self::fast_run(&format!("[ -e \"{}\" ] && echo 1 || echo 0", safe))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
-    }
-
-    pub fn read_node(path: &str) -> Option<String> {
-        let safe = path.replace('"', "\\\"");
-        Self::fast_run(&format!("cat \"{}\" 2>/dev/null", safe))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }
-
-    /// Membaca banyak file sysfs/procfs dalam 1 kali perintah shell (sangat cepat)
-    pub fn read_batch(paths: &[String]) -> HashMap<String, String> {
-        let mut map = HashMap::new();
-        if paths.is_empty() {
-            return map;
+    pub fn write_file(&mut self, path: &str, value: &str) -> bool {
+        if !self.is_rooted {
+            return false;
         }
-        let mut script = String::new();
-        for p in paths {
-            let safe = p.replace('"', "\\\"");
-            script.push_str(&format!(
-                "echo \"{m}{p}\"; [ -r \"{p}\" ] && cat \"{p}\" 2>/dev/null\n",
-                m = ITEM_MARKER,
-                p = safe
-            ));
-        }
-        let raw = match Self::fast_run(&script) {
-            Ok(r) => r,
-            Err(_) => return map,
-        };
-
-        let mut current_key: Option<String> = None;
-        let mut current_val = String::new();
-
-        for line in raw.lines() {
-            if let Some(key) = line.strip_prefix(ITEM_MARKER) {
-                if let Some(prev) = current_key.take() {
-                    let v = current_val.trim().to_string();
-                    if !v.is_empty() {
-                        map.insert(prev, v);
-                    }
-                }
-                current_key = Some(key.to_string());
-                current_val.clear();
-            } else if current_key.is_some() {
-                if !current_val.is_empty() {
-                    current_val.push('\n');
-                }
-                current_val.push_str(line);
-            }
-        }
-        if let Some(prev) = current_key {
-            let v = current_val.trim().to_string();
-            if !v.is_empty() {
-                map.insert(prev, v);
-            }
-        }
-        map
-    }
-
-    pub fn write_node(path: &str, value: &str) -> Result<(), String> {
-        if !is_safe_kernel_path(path) {
-            return Err("Path ditolak: harus berada di dalam /sys/ atau /proc/.".into());
-        }
-        let safe_p = path.replace('"', "\\\"");
-        let safe_v = value.replace('\'', "'\\''");
+        let p_esc = shell_escape(path);
+        let v_esc = shell_escape(value);
         let cmd = format!(
-            "if [ -e \"{p}\" ]; then chmod 644 \"{p}\" 2>/dev/null; printf '%s' '{v}' > \"{p}\"; else exit 1; fi",
-            p = safe_p,
-            v = safe_v
+            "chmod 644 {p} 2>/dev/null; printf '%s' {v} > {p} 2>/dev/null || echo {v} > {p}",
+            p = p_esc,
+            v = v_esc
         );
-        Self::fast_run(&cmd).map(|_| ())
+        self.exec(&cmd).exit_code == 0
     }
 
-    pub fn list_dir(path: &str) -> Vec<String> {
-        let safe = path.replace('"', "\\\"");
-        Self::fast_run(&format!("ls -1 \"{}\" 2>/dev/null", safe))
-            .unwrap_or_default()
-            .lines()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
+    pub fn list_dir(&mut self, dir: &str) -> Result<Vec<FileEntry>, String> {
+        let clean_dir = if dir.is_empty() { "/" } else { dir };
+        let esc = shell_escape(clean_dir);
+        let cmd = format!(
+            "cd {d} 2>/dev/null || exit 2\n\
+             for f in *; do\n\
+               [ \"$f\" = '*' ] && [ ! -e \"$f\" ] && continue\n\
+               if [ -d \"$f\" ]; then\n\
+                 printf 'D|%s|0\\n' \"$f\"\n\
+               elif [ -f \"$f\" ]; then\n\
+                 sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0)\n\
+                 printf 'F|%s|%s\\n' \"$f\" \"$sz\"\n\
+               fi\n\
+             done",
+            d = esc
+        );
+        let res = self.exec(&cmd);
+        if res.exit_code == 2 {
+            return Err(format!("Tidak bisa membuka folder: {}", clean_dir));
+        }
+
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let base = clean_dir.trim_end_matches('/');
+
+        for line in res.stdout.lines() {
+            let mut parts = line.splitn(3, '|');
+            let kind = match parts.next() {
+                Some(k) => k,
+                None => continue,
+            };
+            let name = match parts.next() {
+                Some(n) if !n.is_empty() => n.to_string(),
+                _ => continue,
+            };
+            let size_bytes = parts
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let full_path = if base.is_empty() {
+                format!("/{}", name)
+            } else {
+                format!("{}/{}", base, name)
+            };
+
+            let entry = FileEntry {
+                name,
+                path: full_path,
+                is_dir: kind == "D",
+                size_bytes,
+            };
+            if entry.is_dir {
+                dirs.push(entry);
+            } else {
+                files.push(entry);
+            }
+        }
+
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        dirs.extend(files);
+        Ok(dirs)
     }
 }
 
-pub fn is_safe_kernel_path(path: &str) -> bool {
-    (path.starts_with("/sys/") || path.starts_with("/proc/"))
-        && !path.contains("..")
-        && !path.contains(';')
-        && !path.contains('\n')
-        && !path.contains('`')
+impl Drop for RootShell {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub fn shell_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }

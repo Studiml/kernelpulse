@@ -1,44 +1,75 @@
-use crate::shell::{is_safe_kernel_path, RootShell};
+use crate::shell::{shell_escape, RootShell};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+
+pub const BOOT_SCRIPT_PATH: &str = "/data/adb/service.d/99kernelpulse.sh";
 
 #[derive(Clone, Debug, Default)]
-pub struct CpuCoreInfo {
-    pub index: usize,
-    pub online: bool,
-    pub cur_mhz: u64,
-    pub max_mhz: u64,
+pub struct SystemInfo {
+    pub device_model: String,
+    pub android_ver: String,
+    pub kernel_ver: String,
+    pub kernel_short: String,
+    pub soc: String,
+    pub uptime: String,
+    pub selinux: String,
+    pub is_rooted: bool,
+    pub root_provider: String,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CpuCluster {
-    pub name: String,
-    pub friendly_name: String,
-    pub path: String,
-    pub affected_cpus: String,
-    pub cur_khz: u64,
-    pub min_khz: u64,
-    pub max_khz: u64,
-    pub available_freqs: Vec<u64>,
+    pub id: usize,
+    pub label: String,
+    pub policy_path: String,
+    pub cpus: Vec<usize>,
+    pub cur_freq: u64,
+    pub min_freq: u64,
+    pub max_freq: u64,
+    pub avail_freqs: Vec<u64>,
     pub governor: String,
-    pub available_governors: Vec<String>,
-    pub tunables: Vec<(String, String, String)>, // (name, full_path, value)
+    pub avail_governors: Vec<String>,
+    pub tunables: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct GpuState {
-    pub supported: bool,
-    pub label: String,
-    pub devfreq_path: String,
-    pub cur_hz: u64,
-    pub min_hz: u64,
-    pub max_hz: u64,
-    pub available_freqs_hz: Vec<u64>,
+pub struct CoreInfo {
+    pub id: usize,
+    pub online: bool,
+    pub cur_freq: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GpuInfo {
+    pub present: bool,
+    pub vendor: String,
+    pub cur_freq: u64,
+    pub min_freq: u64,
+    pub max_freq: u64,
+    pub avail_freqs: Vec<u64>,
     pub governor: String,
-    pub available_governors: Vec<String>,
-    pub busy_pct: u32,
-    pub adreno_boost_path: Option<String>,
-    pub adreno_boost: i32,
+    pub avail_governors: Vec<String>,
+    pub busy_pct: Option<f32>,
+    pub cur_path: String,
+    pub min_path: String,
+    pub max_path: String,
+    pub gov_path: String,
+    pub busy_path: String,
+    pub freq_is_hz: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BatteryInfo {
+    pub level: i32,
+    pub status: String,
+    pub temp_c: f32,
+    pub voltage_mv: f32,
+    pub current_ma: f32,
+    pub health: String,
+    pub fast_charge_path: Option<String>,
+    pub fast_charge_on: bool,
+    pub charge_ctrl_path: Option<String>,
+    pub charging_enabled: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,1089 +79,971 @@ pub struct ThermalZone {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct BatteryState {
-    pub level: i32,
-    pub status: String,
-    pub current_ma: f32,
-    pub voltage_mv: i32,
-    pub power_watts: f32,
-    pub temp_c: f32,
-    pub health: String,
-    pub technology: String,
-    pub cycle_count: Option<i32>,
-    pub charge_toggle_path: Option<String>,
-    pub charging_enabled: bool,
-    pub fast_charge_path: Option<String>,
-    pub fast_charge_enabled: bool,
+pub struct RamInfo {
+    pub total_mb: u64,
+    pub used_mb: u64,
+    pub available_mb: u64,
+    pub cached_mb: u64,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct MemoryIoState {
-    pub ram_used_mb: u64,
-    pub ram_total_mb: u64,
-    pub swap_used_mb: u64,
-    pub swap_total_mb: u64,
-    pub zram_supported: bool,
-    pub zram_algo_active: String,
-    pub zram_algos: Vec<String>,
-    pub swappiness: i32,
-    pub dirty_ratio: i32,
-    pub dirty_bg_ratio: i32,
-    pub vfs_cache_pressure: i32,
-    pub block_dev: Option<String>,
-    pub active_scheduler: String,
-    pub available_schedulers: Vec<String>,
-    pub read_ahead_kb: i32,
-    pub iostats_enabled: bool,
+pub struct ZramInfo {
+    pub present: bool,
+    pub is_active: bool,
+    pub disksize_mb: u64,
+    pub orig_data_mb: f32,
+    pub compr_data_mb: f32,
+    pub mem_used_mb: f32,
+    pub swap_used_mb: f32,
+    pub comp_ratio: f32,
+    pub algorithm: String,
+    pub avail_algorithms: Vec<String>,
+    pub swappiness: String,
+    pub vfs_cache_pressure: String,
+    pub dirty_ratio: String,
+    pub dirty_bg_ratio: String,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct MiscState {
-    pub kcal_supported: bool,
-    pub kcal_r: i32,
-    pub kcal_g: i32,
-    pub kcal_b: i32,
-    pub kcal_sat: i32,
-    pub kcal_cont: i32,
-    pub kcal_val: i32,
-    pub dt2w_path: Option<String>,
-    pub dt2w_enabled: bool,
-    pub hbm_path: Option<String>,
-    pub hbm_enabled: bool,
-    pub vib_path: Option<String>,
-    pub vib_val: i32,
-    pub hp_gain_path: Option<String>,
-    pub hp_gain: i32,
-    pub tcp_algo: String,
-    pub available_tcp: Vec<String>,
-    pub wakelock_path: Option<String>,
-    pub blocked_wakelocks: String,
+pub struct BlockDevice {
+    pub name: String,
+    pub scheduler: String,
+    pub avail_schedulers: Vec<String>,
+    pub read_ahead_kb: String,
+    pub sched_path: String,
+    pub ra_path: String,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DeviceStaticInfo {
-    pub model: String,
-    pub soc: String,
-    pub kernel_version: String,
-    pub root_provider: String,
-    pub active_slot: String,
+pub struct KcalInfo {
+    pub present: bool,
+    pub base_path: String,
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+    pub sat: u32,
+    pub val: u32,
+    pub cont: u32,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct SystemSnapshot {
-    pub has_root: bool,
-    pub device: DeviceStaticInfo,
-    pub cpu_load_pct: f32,
-    pub cpu_temp_c: f32,
-    pub uptime_text: String,
-    pub cores: Vec<CpuCoreInfo>,
+pub struct WakelockItem {
+    pub name: String,
+    pub path: String,
+    pub blocked: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DeviceSnapshot {
+    pub system: SystemInfo,
     pub clusters: Vec<CpuCluster>,
-    pub gpu: GpuState,
-    pub battery: BatteryState,
+    pub cores: Vec<CoreInfo>,
+    pub cpu_load_pct: f32,
+    pub prev_cpu_total: u64,
+    pub prev_cpu_idle: u64,
+    pub gpu: GpuInfo,
+    pub battery: BatteryInfo,
     pub thermals: Vec<ThermalZone>,
-    pub mem_io: MemoryIoState,
-    pub misc: MiscState,
+    pub ram: RamInfo,
+    pub zram: ZramInfo,
+    pub blocks: Vec<BlockDevice>,
+    pub kcal: KcalInfo,
+    pub wakelocks: Vec<WakelockItem>,
+    pub boot_script_active: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PerfProfile {
-    Battery,
-    Balanced,
-    Performance,
-    Gaming,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KernelProfile {
+    pub name: String,
+    pub version: u32,
+    pub tweaks: BTreeMap<String, String>,
+    pub zram_size_mb: Option<u64>,
+    pub zram_algo: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct SavedProfileJson {
-    pub schema_version: u32,
-    pub device_model: String,
-    pub apply_on_boot: bool,
-    pub boot_delay_sec: u32,
-    pub tweaks: HashMap<String, String>,
-}
-
-/// Scanner statis yang hanya dijalankan sekali untuk menemukan semua path unik HP ini
-#[derive(Clone, Debug, Default)]
-struct DiscoveredPaths {
-    scanned: bool,
-    device: DeviceStaticInfo,
-    cpu_count: usize,
-    policy_dirs: Vec<String>,
-    gpu_devfreq: Option<(String, String)>, // (label, path)
-    gpu_busy_path: Option<String>,
-    adreno_boost_path: Option<String>,
-    thermal_zones: Vec<(String, String)>, // (type, temp_path)
-    charge_toggle_path: Option<String>,
-    fast_charge_path: Option<String>,
-    block_dev: Option<String>,
-    zram_supported: bool,
-    kcal_supported: bool,
-    dt2w_path: Option<String>,
-    hbm_path: Option<String>,
-    vib_path: Option<String>,
-    hp_gain_path: Option<String>,
-    wakelock_path: Option<String>,
-}
-
-pub struct KernelReader {
-    paths: DiscoveredPaths,
-    prev_total: u64,
-    prev_idle: u64,
-    tick_count: u64,
-}
-
-impl KernelReader {
-    pub fn new() -> Self {
-        Self {
-            paths: DiscoveredPaths::default(),
-            prev_total: 0,
-            prev_idle: 0,
-            tick_count: 0,
-        }
+pub fn format_freq_khz(khz: u64) -> String {
+    if khz == 0 {
+        return "--".to_string();
     }
-
-    fn discover_once(&mut self) {
-        if self.paths.scanned {
-            return;
-        }
-
-        let prop_cmd = r#"
-echo "M:$(getprop ro.product.manufacturer) $(getprop ro.product.model)"
-echo "S:$(getprop ro.soc.model 2>/dev/null || getprop ro.board.platform)"
-echo "L:$(getprop ro.boot.slot_suffix)"
-if [ -d /data/adb/ksu ]; then echo "R:KernelSU"
-elif [ -d /data/adb/ap ]; then echo "R:APatch"
-elif command -v magisk >/dev/null 2>&1; then echo "R:Magisk"
-else echo "R:Superuser"
-fi
-"#;
-        let props = RootShell::fast_run(prop_cmd).unwrap_or_default();
-        let mut dev = DeviceStaticInfo::default();
-        for line in props.lines() {
-            if let Some(v) = line.strip_prefix("M:") {
-                dev.model = v.trim().to_string();
-            } else if let Some(v) = line.strip_prefix("S:") {
-                dev.soc = v.trim().to_string();
-            } else if let Some(v) = line.strip_prefix("L:") {
-                dev.active_slot = if v.trim().is_empty() {
-                    "A-Only".into()
-                } else {
-                    v.trim().to_uppercase()
-                };
-            } else if let Some(v) = line.strip_prefix("R:") {
-                dev.root_provider = v.trim().to_string();
-            }
-        }
-        dev.kernel_version = RootShell::read_node("/proc/version")
-            .unwrap_or_else(|| "-".into())
-            .split('(')
-            .next()
-            .unwrap_or("-")
-            .trim()
-            .to_string();
-
-        // Hitung jumlah CPU core
-        let cpu_entries = RootShell::list_dir("/sys/devices/system/cpu");
-        let mut cpu_count = 0usize;
-        for i in 0..16 {
-            if cpu_entries.iter().any(|e| e == &format!("cpu{}", i)) {
-                cpu_count = i + 1;
-            } else {
-                break;
-            }
-        }
-
-        // Temukan semua CPU policy
-        let mut policies: Vec<String> = RootShell::list_dir("/sys/devices/system/cpu/cpufreq")
-            .into_iter()
-            .filter(|p| p.starts_with("policy"))
-            .collect();
-        policies.sort_by_key(|p| p.trim_start_matches("policy").parse::<u32>().unwrap_or(99));
-
-        // Auto-scan GPU (Adreno, Mali, PowerVR, Exynos, Tensor)
-        let gpu_devfreq = discover_gpu_devfreq();
-        let gpu_busy_candidates = [
-            "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
-            "/sys/class/misc/mali0/device/utilization",
-            "/sys/kernel/gpu/gpu_busy",
-        ];
-        let gpu_busy_path = gpu_busy_candidates
-            .iter()
-            .find(|p| RootShell::exists(p))
-            .map(|s| (*s).to_string());
-        let adreno_boost_path = if RootShell::exists("/sys/class/kgsl/kgsl-3d0/adrenoboost") {
-            Some("/sys/class/kgsl/kgsl-3d0/adrenoboost".into())
-        } else {
-            None
-        };
-
-        // Auto-scan Thermal Zones
-        let thermal_zones = discover_thermal_zones();
-
-        // Battery, Block, ZRAM, Display, Sound, Wakelock
-        let charge_toggle_path = [
-            "/sys/class/power_supply/battery/input_suspend",
-            "/sys/class/power_supply/battery/charging_enabled",
-            "/sys/class/power_supply/battery/battery_charging_enabled",
-            "/sys/class/power_supply/battery/batt_slate_mode",
-            "/sys/class/power_supply/battery/mmi_charging_enable",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let fast_charge_path = [
-            "/sys/kernel/fast_charge/force_fast_charge",
-            "/sys/class/power_supply/battery/allow_hvdcp3",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let block_dev = [
-            "/sys/block/sda",
-            "/sys/block/mmcblk0",
-            "/sys/block/nvme0n1",
-            "/sys/block/dm-0",
-        ]
-        .iter()
-        .find(|d| RootShell::exists(&format!("{}/queue/scheduler", d)))
-        .map(|s| (*s).to_string());
-
-        let zram_supported = RootShell::exists("/sys/block/zram0/comp_algorithm");
-        let kcal_supported = RootShell::exists("/sys/devices/platform/kcal_ctrl.0/kcal");
-
-        let dt2w_path = [
-            "/sys/touchpanel/double_tap",
-            "/sys/android_touch/doubletap2wake",
-            "/proc/touchpanel/double_tap_enable",
-            "/sys/devices/virtual/touch/touch_dev/double_tap",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let hbm_path = [
-            "/sys/class/drm/card0-DSI-1/hbm",
-            "/sys/devices/platform/soc/ae00000.qcom,mdss_mdp/drm/card0/card0-DSI-1/hbm",
-            "/sys/class/graphics/fb0/hbm",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let vib_path = [
-            "/sys/class/timed_output/vibrator/vtg_level",
-            "/sys/class/leds/vibrator/gain",
-            "/sys/devices/virtual/timed_output/vibrator/vtg_level",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let hp_gain_path = [
-            "/sys/kernel/sound_control/headphone_gain",
-            "/sys/kernel/sound_control_3/gpl_headphone_gain",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        let wakelock_path = [
-            "/sys/class/misc/boeffla_wl_blocker/wakelock_blocker",
-            "/sys/module/wakelock/parameters/default_wakelocks",
-        ]
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .map(|s| (*s).to_string());
-
-        self.paths = DiscoveredPaths {
-            scanned: true,
-            device: dev,
-            cpu_count,
-            policy_dirs: policies,
-            gpu_devfreq,
-            gpu_busy_path,
-            adreno_boost_path,
-            thermal_zones,
-            charge_toggle_path,
-            fast_charge_path,
-            block_dev,
-            zram_supported,
-            kcal_supported,
-            dt2w_path,
-            hbm_path,
-            vib_path,
-            hp_gain_path,
-            wakelock_path,
-        };
-    }
-
-    pub fn read_snapshot(&mut self) -> SystemSnapshot {
-        if !RootShell::has_root() {
-            return SystemSnapshot {
-                has_root: false,
-                ..Default::default()
-            };
-        }
-        self.discover_once();
-        self.tick_count += 1;
-
-        // Kumpulkan semua path yang akan dibaca sekaligus dalam 1 batch!
-        let mut batch: Vec<String> = vec![
-            "/proc/stat".into(),
-            "/proc/uptime".into(),
-            "/proc/meminfo".into(),
-            "/proc/sys/vm/swappiness".into(),
-            "/proc/sys/vm/dirty_ratio".into(),
-            "/proc/sys/vm/dirty_background_ratio".into(),
-            "/proc/sys/vm/vfs_cache_pressure".into(),
-            "/proc/sys/net/ipv4/tcp_congestion_control".into(),
-            "/proc/sys/net/ipv4/tcp_available_congestion_control".into(),
-            "/sys/class/power_supply/battery/capacity".into(),
-            "/sys/class/power_supply/battery/status".into(),
-            "/sys/class/power_supply/battery/current_now".into(),
-            "/sys/class/power_supply/battery/voltage_now".into(),
-            "/sys/class/power_supply/battery/temp".into(),
-            "/sys/class/power_supply/battery/health".into(),
-            "/sys/class/power_supply/battery/technology".into(),
-            "/sys/class/power_supply/battery/cycle_count".into(),
-        ];
-
-        for i in 0..self.paths.cpu_count {
-            batch.push(format!("/sys/devices/system/cpu/cpu{}/online", i));
-            batch.push(format!("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_cur_freq", i));
-            batch.push(format!("/sys/devices/system/cpu/cpu{}/cpufreq/cpuinfo_max_freq", i));
-        }
-
-        for p in &self.paths.policy_dirs {
-            let base = format!("/sys/devices/system/cpu/cpufreq/{}", p);
-            batch.push(format!("{}/affected_cpus", base));
-            batch.push(format!("{}/scaling_cur_freq", base));
-            batch.push(format!("{}/scaling_min_freq", base));
-            batch.push(format!("{}/scaling_max_freq", base));
-            batch.push(format!("{}/scaling_available_frequencies", base));
-            batch.push(format!("{}/scaling_governor", base));
-            batch.push(format!("{}/scaling_available_governors", base));
-        }
-
-        if let Some((_, ref gpath)) = self.paths.gpu_devfreq {
-            batch.push(format!("{}/cur_freq", gpath));
-            batch.push(format!("{}/min_freq", gpath));
-            batch.push(format!("{}/max_freq", gpath));
-            batch.push(format!("{}/available_frequencies", gpath));
-            batch.push(format!("{}/governor", gpath));
-            batch.push(format!("{}/available_governors", gpath));
-        }
-        if let Some(ref p) = self.paths.gpu_busy_path {
-            batch.push(p.clone());
-        }
-        if let Some(ref p) = self.paths.adreno_boost_path {
-            batch.push(p.clone());
-        }
-
-        for (_, tpath) in &self.paths.thermal_zones {
-            batch.push(tpath.clone());
-        }
-
-        if let Some(ref p) = self.paths.charge_toggle_path {
-            batch.push(p.clone());
-        }
-        if let Some(ref p) = self.paths.fast_charge_path {
-            batch.push(p.clone());
-        }
-        if let Some(ref dev) = self.paths.block_dev {
-            batch.push(format!("{}/queue/scheduler", dev));
-            batch.push(format!("{}/queue/read_ahead_kb", dev));
-            batch.push(format!("{}/queue/iostats", dev));
-        }
-        if self.paths.zram_supported {
-            batch.push("/sys/block/zram0/comp_algorithm".into());
-        }
-        if self.paths.kcal_supported {
-            batch.push("/sys/devices/platform/kcal_ctrl.0/kcal".into());
-            batch.push("/sys/devices/platform/kcal_ctrl.0/kcal_sat".into());
-            batch.push("/sys/devices/platform/kcal_ctrl.0/kcal_cont".into());
-            batch.push("/sys/devices/platform/kcal_ctrl.0/kcal_val".into());
-        }
-        for opt in [
-            &self.paths.dt2w_path,
-            &self.paths.hbm_path,
-            &self.paths.vib_path,
-            &self.paths.hp_gain_path,
-            &self.paths.wakelock_path,
-        ] {
-            if let Some(p) = opt {
-                batch.push(p.clone());
-            }
-        }
-
-        let data = RootShell::read_batch(&batch);
-
-        let cpu_load_pct = self.parse_cpu_load(data.get("/proc/stat"));
-        let uptime_text = parse_uptime(data.get("/proc/uptime"));
-        let cores = self.parse_cores(&data);
-        let clusters = self.parse_clusters(&data);
-        let gpu = self.parse_gpu(&data);
-        let (thermals, cpu_temp_c) = self.parse_thermals(&data);
-        let battery = self.parse_battery(&data);
-        let mem_io = self.parse_mem_io(&data);
-        let misc = self.parse_misc(&data);
-
-        SystemSnapshot {
-            has_root: true,
-            device: self.paths.device.clone(),
-            cpu_load_pct,
-            cpu_temp_c,
-            uptime_text,
-            cores,
-            clusters,
-            gpu,
-            battery,
-            thermals,
-            mem_io,
-            misc,
-        }
-    }
-
-    fn parse_cpu_load(&mut self, raw: Option<&String>) -> f32 {
-        let content = match raw {
-            Some(c) => c,
-            None => return 0.0_f32,
-        };
-        let line = match content.lines().find(|l| l.starts_with("cpu ")) {
-            Some(l) => l,
-            None => return 0.0_f32,
-        };
-        let nums: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        if nums.len() < 4 {
-            return 0.0_f32;
-        }
-        let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
-        let total: u64 = nums.iter().sum();
-        let diff_t = total.saturating_sub(self.prev_total);
-        let diff_i = idle.saturating_sub(self.prev_idle);
-        self.prev_total = total;
-        self.prev_idle = idle;
-        if diff_t == 0 {
-            0.0_f32
-        } else {
-            (((diff_t - diff_i) as f32 / diff_t as f32) * 100.0_f32).clamp(0.0_f32, 100.0_f32)
-        }
-    }
-
-    fn parse_cores(&self, data: &HashMap<String, String>) -> Vec<CpuCoreInfo> {
-        let mut cores = Vec::new();
-        for i in 0..self.paths.cpu_count {
-            let online = if i == 0 {
-                true
-            } else {
-                data.get(&format!("/sys/devices/system/cpu/cpu{}/online", i))
-                    .map(|v| v.trim() != "0")
-                    .unwrap_or(true)
-            };
-            let cur_khz = data
-                .get(&format!("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_cur_freq", i))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let max_khz = data
-                .get(&format!("/sys/devices/system/cpu/cpu{}/cpufreq/cpuinfo_max_freq", i))
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(cur_khz.max(1));
-            cores.push(CpuCoreInfo {
-                index: i,
-                online,
-                cur_mhz: cur_khz / 1000,
-                max_mhz: max_khz / 1000,
-            });
-        }
-        cores
-    }
-
-    fn parse_clusters(&self, data: &HashMap<String, String>) -> Vec<CpuCluster> {
-        let total_policies = self.paths.policy_dirs.len();
-        self.paths
-            .policy_dirs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, p)| {
-                let base = format!("/sys/devices/system/cpu/cpufreq/{}", p);
-                let cur = data.get(&format!("{}/scaling_cur_freq", base))?.parse().ok()?;
-                let min = data
-                    .get(&format!("{}/scaling_min_freq", base))
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cur);
-                let max = data
-                    .get(&format!("{}/scaling_max_freq", base))
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(cur);
-                let mut freqs: Vec<u64> = data
-                    .get(&format!("{}/scaling_available_frequencies", base))
-                    .map(|s| s.split_whitespace().filter_map(|v| v.parse().ok()).collect())
-                    .unwrap_or_default();
-                freqs.sort();
-                freqs.dedup();
-                if freqs.is_empty() {
-                    freqs = vec![min, max];
-                }
-                let gov = data
-                    .get(&format!("{}/scaling_governor", base))
-                    .cloned()
-                    .unwrap_or_else(|| "-".into());
-                let govs: Vec<String> = data
-                    .get(&format!("{}/scaling_available_governors", base))
-                    .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
-                    .unwrap_or_default();
-                let affected = data
-                    .get(&format!("{}/affected_cpus", base))
-                    .cloned()
-                    .unwrap_or_else(|| p.clone());
-
-                let friendly = match (idx, total_policies) {
-                    (0, 1) => "ALL CORES".into(),
-                    (0, _) => "LITTLE Cluster".into(),
-                    (1, 2) => "BIG Cluster".into(),
-                    (1, _) => "BIG Cluster".into(),
-                    _ => "PRIME Cluster".into(),
-                };
-
-                // Baca governor tunables (tiap 3 tick atau tick pertama agar tetap ringan)
-                let tunables = if self.tick_count == 1 || self.tick_count % 4 == 0 {
-                    read_governor_tunables(&base, &gov)
-                } else {
-                    Vec::new()
-                };
-
-                Some(CpuCluster {
-                    name: p.to_uppercase(),
-                    friendly_name: friendly,
-                    path: base,
-                    affected_cpus: affected,
-                    cur_khz: cur,
-                    min_khz: min,
-                    max_khz: max,
-                    available_freqs: freqs,
-                    governor: gov,
-                    available_governors: govs,
-                    tunables,
-                })
-            })
-            .collect()
-    }
-
-    fn parse_gpu(&self, data: &HashMap<String, String>) -> GpuState {
-        let (label, path) = match &self.paths.gpu_devfreq {
-            Some(v) => v.clone(),
-            None => return GpuState::default(),
-        };
-        let cur = data
-            .get(&format!("{}/cur_freq", path))
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let min = data
-            .get(&format!("{}/min_freq", path))
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(cur);
-        let max = data
-            .get(&format!("{}/max_freq", path))
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(cur);
-        let mut freqs: Vec<u64> = data
-            .get(&format!("{}/available_frequencies", path))
-            .map(|s| s.split_whitespace().filter_map(|v| v.parse().ok()).collect())
-            .unwrap_or_default();
-        freqs.sort();
-        freqs.dedup();
-        let gov = data
-            .get(&format!("{}/governor", path))
-            .cloned()
-            .unwrap_or_else(|| "-".into());
-        let govs: Vec<String> = data
-            .get(&format!("{}/available_governors", path))
-            .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
-            .unwrap_or_default();
-        let busy = self
-            .paths
-            .gpu_busy_path
-            .as_ref()
-            .and_then(|p| data.get(p))
-            .and_then(|s| s.replace('%', "").trim().parse::<u32>().ok())
-            .unwrap_or_else(|| {
-                if max > 0 {
-                    ((cur as f32 / max as f32) * 100.0_f32) as u32
-                } else {
-                    0
-                }
-            });
-        let boost = self
-            .paths
-            .adreno_boost_path
-            .as_ref()
-            .and_then(|p| data.get(p))
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0);
-
-        GpuState {
-            supported: true,
-            label,
-            devfreq_path: path,
-            cur_hz: cur,
-            min_hz: min,
-            max_hz: max,
-            available_freqs_hz: freqs,
-            governor: gov,
-            available_governors: govs,
-            busy_pct: busy.min(100),
-            adreno_boost_path: self.paths.adreno_boost_path.clone(),
-            adreno_boost: boost,
-        }
-    }
-
-    fn parse_thermals(&self, data: &HashMap<String, String>) -> (Vec<ThermalZone>, f32) {
-        let mut zones = Vec::new();
-        let mut cpu_max = 0.0_f32;
-        for (name, path) in &self.paths.thermal_zones {
-            if let Some(raw) = data.get(path).and_then(|s| s.parse::<f32>().ok()) {
-                let c = if raw > 1000.0_f32 { raw / 1000.0_f32 } else { raw };
-                if (5.0_f32..=125.0_f32).contains(&c) {
-                    let low = name.to_lowercase();
-                    if (low.contains("cpu") || low.contains("soc") || low.contains("tsens") || low.contains("ap"))
-                        && c > cpu_max
-                    {
-                        cpu_max = c;
-                    }
-                    zones.push(ThermalZone {
-                        name: name.clone(),
-                        temp_c: c,
-                    });
-                }
-            }
-        }
-        if cpu_max == 0.0_f32 {
-            cpu_max = zones.iter().map(|z| z.temp_c).fold(0.0_f32, f32::max);
-        }
-        (zones, cpu_max)
-    }
-
-    fn parse_battery(&self, data: &HashMap<String, String>) -> BatteryState {
-        let dir = "/sys/class/power_supply/battery";
-        let level = data.get(&format!("{}/capacity", dir)).and_then(|s| s.parse().ok()).unwrap_or(0);
-        let status = data.get(&format!("{}/status", dir)).cloned().unwrap_or_else(|| "-".into());
-        let raw_cur = data.get(&format!("{}/current_now", dir)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0_f32);
-        let current_ma = if raw_cur.abs() > 10_000.0_f32 { raw_cur / 1000.0_f32 } else { raw_cur };
-        let raw_v = data.get(&format!("{}/voltage_now", dir)).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        let voltage_mv = if raw_v > 10_000 { (raw_v / 1000) as i32 } else { raw_v as i32 };
-        let power_watts = (voltage_mv as f32 / 1000.0_f32) * (current_ma.abs() / 1000.0_f32);
-        let raw_t = data.get(&format!("{}/temp", dir)).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0_f32);
-        let temp_c = if raw_t > 100.0_f32 { raw_t / 10.0_f32 } else { raw_t };
-        let health = data.get(&format!("{}/health", dir)).cloned().unwrap_or_else(|| "-".into());
-        let technology = data.get(&format!("{}/technology", dir)).cloned().unwrap_or_else(|| "Li-ion".into());
-        let cycle_count = data.get(&format!("{}/cycle_count", dir)).and_then(|s| s.parse().ok());
-
-        let charging_enabled = if let Some(ref p) = self.paths.charge_toggle_path {
-            let v = data.get(p).and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
-            if p.contains("suspend") || p.contains("slate") { v == 0 } else { v == 1 }
-        } else {
-            true
-        };
-
-        let fast_charge_enabled = self
-            .paths
-            .fast_charge_path
-            .as_ref()
-            .and_then(|p| data.get(p))
-            .map(|v| v == "1")
-            .unwrap_or(false);
-
-        BatteryState {
-            level,
-            status,
-            current_ma,
-            voltage_mv,
-            power_watts,
-            temp_c,
-            health,
-            technology,
-            cycle_count,
-            charge_toggle_path: self.paths.charge_toggle_path.clone(),
-            charging_enabled,
-            fast_charge_path: self.paths.fast_charge_path.clone(),
-            fast_charge_enabled,
-        }
-    }
-
-    fn parse_mem_io(&self, data: &HashMap<String, String>) -> MemoryIoState {
-        let (mut ram_t, mut ram_a, mut swap_t, mut swap_f) = (0u64, 0u64, 0u64, 0u64);
-        if let Some(info) = data.get("/proc/meminfo") {
-            for line in info.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    let kb: u64 = parts[1].parse().unwrap_or(0);
-                    match parts[0] {
-                        "MemTotal:" => ram_t = kb / 1024,
-                        "MemAvailable:" => ram_a = kb / 1024,
-                        "SwapTotal:" => swap_t = kb / 1024,
-                        "SwapFree:" => swap_f = kb / 1024,
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let (zram_active, zram_algos) = parse_bracket_list(data.get("/sys/block/zram0/comp_algorithm"));
-
-        let mut active_sched = "-".to_string();
-        let mut avail_scheds = Vec::new();
-        let mut read_ahead = 128;
-        let mut iostats = true;
-
-        if let Some(ref dev) = self.paths.block_dev {
-            let (a, list) = parse_bracket_list(data.get(&format!("{}/queue/scheduler", dev)));
-            active_sched = a;
-            avail_scheds = list;
-            read_ahead = data
-                .get(&format!("{}/queue/read_ahead_kb", dev))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(128);
-            iostats = data
-                .get(&format!("{}/queue/iostats", dev))
-                .map(|s| s == "1")
-                .unwrap_or(true);
-        }
-
-        MemoryIoState {
-            ram_used_mb: ram_t.saturating_sub(ram_a),
-            ram_total_mb: ram_t,
-            swap_used_mb: swap_t.saturating_sub(swap_f),
-            swap_total_mb: swap_t,
-            zram_supported: self.paths.zram_supported,
-            zram_algo_active: zram_active,
-            zram_algos,
-            swappiness: data.get("/proc/sys/vm/swappiness").and_then(|s| s.parse().ok()).unwrap_or(60),
-            dirty_ratio: data.get("/proc/sys/vm/dirty_ratio").and_then(|s| s.parse().ok()).unwrap_or(20),
-            dirty_bg_ratio: data.get("/proc/sys/vm/dirty_background_ratio").and_then(|s| s.parse().ok()).unwrap_or(10),
-            vfs_cache_pressure: data.get("/proc/sys/vm/vfs_cache_pressure").and_then(|s| s.parse().ok()).unwrap_or(100),
-            block_dev: self.paths.block_dev.clone(),
-            active_scheduler: active_sched,
-            available_schedulers: avail_scheds,
-            read_ahead_kb: read_ahead,
-            iostats_enabled: iostats,
-        }
-    }
-
-    fn parse_misc(&self, data: &HashMap<String, String>) -> MiscState {
-        let mut kcal = (256, 256, 256);
-        if self.paths.kcal_supported {
-            if let Some(rgb) = data.get("/sys/devices/platform/kcal_ctrl.0/kcal") {
-                let nums: Vec<i32> = rgb.split_whitespace().filter_map(|v| v.parse().ok()).collect();
-                if nums.len() >= 3 {
-                    kcal = (nums[0], nums[1], nums[2]);
-                }
-            }
-        }
-        let tcp_algo = data
-            .get("/proc/sys/net/ipv4/tcp_congestion_control")
-            .cloned()
-            .unwrap_or_else(|| "-".into());
-        let available_tcp: Vec<String> = data
-            .get("/proc/sys/net/ipv4/tcp_available_congestion_control")
-            .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
-            .unwrap_or_default();
-
-        MiscState {
-            kcal_supported: self.paths.kcal_supported,
-            kcal_r: kcal.0,
-            kcal_g: kcal.1,
-            kcal_b: kcal.2,
-            kcal_sat: data.get("/sys/devices/platform/kcal_ctrl.0/kcal_sat").and_then(|s| s.parse().ok()).unwrap_or(255),
-            kcal_cont: data.get("/sys/devices/platform/kcal_ctrl.0/kcal_cont").and_then(|s| s.parse().ok()).unwrap_or(255),
-            kcal_val: data.get("/sys/devices/platform/kcal_ctrl.0/kcal_val").and_then(|s| s.parse().ok()).unwrap_or(255),
-            dt2w_path: self.paths.dt2w_path.clone(),
-            dt2w_enabled: self.paths.dt2w_path.as_ref().and_then(|p| data.get(p)).map(|v| v == "1").unwrap_or(false),
-            hbm_path: self.paths.hbm_path.clone(),
-            hbm_enabled: self.paths.hbm_path.as_ref().and_then(|p| data.get(p)).map(|v| v != "0").unwrap_or(false),
-            vib_path: self.paths.vib_path.clone(),
-            vib_val: self.paths.vib_path.as_ref().and_then(|p| data.get(p)).and_then(|s| s.parse().ok()).unwrap_or(0),
-            hp_gain_path: self.paths.hp_gain_path.clone(),
-            hp_gain: self
-                .paths
-                .hp_gain_path
-                .as_ref()
-                .and_then(|p| data.get(p))
-                .and_then(|s| s.split_whitespace().next())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0),
-            tcp_algo,
-            available_tcp,
-            wakelock_path: self.paths.wakelock_path.clone(),
-            blocked_wakelocks: self.paths.wakelock_path.as_ref().and_then(|p| data.get(p)).cloned().unwrap_or_default(),
-        }
+    if khz >= 1_000_000 {
+        format!("{:.2} GHz", khz as f64 / 1_000_000.0)
+    } else {
+        format!("{} MHz", khz / 1000)
     }
 }
 
-fn discover_gpu_devfreq() -> Option<(String, String)> {
-    let direct = [
-        ("Qualcomm Adreno", "/sys/class/kgsl/kgsl-3d0/devfreq"),
-        ("ARM Mali", "/sys/class/misc/mali0/device/devfreq"),
-    ];
-    for (label, path) in direct {
-        if RootShell::exists(&format!("{}/available_frequencies", path))
-            || RootShell::exists(&format!("{}/cur_freq", path))
-        {
-            return Some((label.into(), path.into()));
-        }
+pub fn format_gpu_freq(raw: u64, is_hz: bool) -> String {
+    if raw == 0 {
+        return "--".to_string();
     }
-    // Auto-scan /sys/class/devfreq/* untuk MediaTek, Exynos, Tensor, Mali modern
-    for entry in RootShell::list_dir("/sys/class/devfreq") {
-        let low = entry.to_lowercase();
-        if low.contains("gpu") || low.contains("mali") || low.contains("kgsl") || low.contains("pvr") {
-            let full = format!("/sys/class/devfreq/{}", entry);
-            if RootShell::exists(&format!("{}/cur_freq", full)) {
-                return Some((format!("GPU ({})", entry), full));
-            }
-        }
+    if is_hz {
+        format!("{} MHz", raw / 1_000_000)
+    } else if raw > 10_000_000 {
+        format!("{} MHz", raw / 1_000_000)
+    } else if raw > 10_000 {
+        format!("{} MHz", raw / 1000)
+    } else {
+        format!("{} MHz", raw)
     }
-    None
 }
 
-fn discover_thermal_zones() -> Vec<(String, String)> {
-    let cmd = r#"
-for z in /sys/class/thermal/thermal_zone*; do
-  [ -r "$z/type" ] && [ -r "$z/temp" ] && echo "$(cat "$z/type")|$z/temp"
-done | head -n 20
-"#;
-    RootShell::fast_run(cmd)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let (t, p) = line.split_once('|')?;
-            Some((t.trim().to_string(), p.trim().to_string()))
-        })
-        .collect()
-}
-
-fn read_governor_tunables(policy_path: &str, gov: &str) -> Vec<(String, String, String)> {
-    let dir = format!("{}/{}", policy_path, gov);
-    if !RootShell::exists(&dir) {
-        return Vec::new();
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
     }
-    let files = RootShell::list_dir(&dir);
-    let paths: Vec<String> = files.iter().take(8).map(|f| format!("{}/{}", dir, f)).collect();
-    let vals = RootShell::read_batch(&paths);
-    files
-        .into_iter()
-        .take(8)
-        .filter_map(|f| {
-            let full = format!("{}/{}", dir, f);
-            let v = vals.get(&full)?.clone();
-            Some((f, full, v))
-        })
-        .collect()
 }
 
-fn parse_bracket_list(raw: Option<&String>) -> (String, Vec<String>) {
-    let mut active = "-".to_string();
+fn parse_bracketed_list(raw: &str) -> (String, Vec<String>) {
+    let mut active = String::new();
     let mut list = Vec::new();
-    if let Some(text) = raw {
-        for tok in text.split_whitespace() {
-            if tok.starts_with('[') && tok.ends_with(']') {
-                let clean = tok.trim_matches(|c| c == '[' || c == ']').to_string();
-                active = clean.clone();
-                list.push(clean);
-            } else {
-                list.push(tok.to_string());
-            }
+    for tok in raw.split_whitespace() {
+        if tok.starts_with('[') && tok.ends_with(']') && tok.len() >= 2 {
+            let clean = tok[1..tok.len() - 1].to_string();
+            active = clean.clone();
+            list.push(clean);
+        } else if !tok.is_empty() {
+            list.push(tok.to_string());
+        }
+    }
+    if active.is_empty() {
+        if let Some(first) = list.first() {
+            active = first.clone();
         }
     }
     (active, list)
 }
 
-fn parse_uptime(raw: Option<&String>) -> String {
-    let secs = raw
-        .and_then(|s| s.split_whitespace().next())
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64;
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    format!("{}j {}m", h, m)
-}
+pub fn scan_initial(shell: &mut RootShell) -> DeviceSnapshot {
+    let mut snap = DeviceSnapshot::default();
+    snap.system.is_rooted = shell.is_rooted;
+    snap.system.root_provider = shell.provider.clone();
 
-// ==========================================
-// AKSI TUNING, PROFIL, ZRAM, FLASHER & JSON
-// ==========================================
-pub fn apply_profile(
-    profile: PerfProfile,
-    snap: &SystemSnapshot,
-    saved: &mut HashMap<String, String>,
-) -> String {
-    let mut ok = 0usize;
-    for c in &snap.clusters {
-        if c.available_freqs.is_empty() {
-            continue;
+    // 1. System info (single shell call)
+    let sys_cmd = "\
+        printf 'MODEL=%s\\n' \"$(getprop ro.product.model 2>/dev/null)\"\n\
+        printf 'AND=%s\\n' \"$(getprop ro.build.version.release 2>/dev/null)\"\n\
+        printf 'SOC=%s\\n' \"$(getprop ro.board.platform 2>/dev/null || getprop ro.hardware 2>/dev/null)\"\n\
+        printf 'KVER=%s\\n' \"$(uname -r 2>/dev/null)\"\n\
+        printf 'KFULL=%s\\n' \"$(cat /proc/version 2>/dev/null | cut -c1-110)\"\n\
+        printf 'SEL=%s\\n' \"$(getenforce 2>/dev/null || echo Unknown)\"\n\
+        [ -f /data/adb/service.d/99kernelpulse.sh ] && echo 'BOOT=1' || echo 'BOOT=0'\n\
+    ";
+    let res = shell.exec(sys_cmd);
+    for line in res.stdout.lines() {
+        if let Some(v) = line.strip_prefix("MODEL=") {
+            snap.system.device_model = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("AND=") {
+            snap.system.android_ver = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("SOC=") {
+            snap.system.soc = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("KVER=") {
+            snap.system.kernel_short = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("KFULL=") {
+            snap.system.kernel_ver = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("SEL=") {
+            snap.system.selinux = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("BOOT=") {
+            snap.boot_script_active = v.trim() == "1";
         }
-        let max_idx = match profile {
-            PerfProfile::Battery => (c.available_freqs.len() as f32 * 0.55_f32) as usize,
-            PerfProfile::Balanced => (c.available_freqs.len() as f32 * 0.85_f32) as usize,
-            PerfProfile::Performance | PerfProfile::Gaming => c.available_freqs.len() - 1,
-        }
-        .min(c.available_freqs.len() - 1);
+    }
+    if snap.system.device_model.is_empty() {
+        snap.system.device_model = "Android Device".to_string();
+    }
+    if snap.system.kernel_short.is_empty() {
+        snap.system.kernel_short = "Linux Kernel".to_string();
+    }
 
-        let f_path = format!("{}/scaling_max_freq", c.path);
-        let f_val = c.available_freqs[max_idx].to_string();
-        if RootShell::write_node(&f_path, &f_val).is_ok() {
-            saved.insert(f_path, f_val);
-            ok += 1;
+    // 2. Discover CPU policies / clusters
+    let pol_cmd = "\
+        for p in /sys/devices/system/cpu/cpufreq/policy*; do\n\
+          [ -d \"$p\" ] || continue\n\
+          printf 'POL|%s|%s|%s|%s\\n' \
+            \"$p\" \
+            \"$(cat \"$p/related_cpus\" 2>/dev/null || cat \"$p/affected_cpus\" 2>/dev/null)\" \
+            \"$(cat \"$p/scaling_available_frequencies\" 2>/dev/null)\" \
+            \"$(cat \"$p/scaling_available_governors\" 2>/dev/null)\"\n\
+        done";
+    let pol_res = shell.exec(pol_cmd);
+    let mut clusters = Vec::new();
+    for line in pol_res.stdout.lines() {
+        if let Some(rest) = line.strip_prefix("POL|") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() == 4 {
+                let policy_path = parts[0].trim().to_string();
+                let cpus: Vec<usize> = parts[1]
+                    .split_whitespace()
+                    .filter_map(|x| x.parse::<usize>().ok())
+                    .collect();
+                let mut avail_freqs: Vec<u64> = parts[2]
+                    .split_whitespace()
+                    .filter_map(|x| x.parse::<u64>().ok())
+                    .collect();
+                avail_freqs.sort_unstable();
+                avail_freqs.dedup();
+                let avail_governors: Vec<String> = parts[3]
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                let idx = clusters.len();
+                clusters.push(CpuCluster {
+                    id: idx,
+                    label: String::new(),
+                    policy_path,
+                    cpus,
+                    avail_freqs,
+                    avail_governors,
+                    ..Default::default()
+                });
+            }
         }
-
-        let preferred: &[&str] = match profile {
-            PerfProfile::Battery => &["powersave", "schedutil", "conservative"],
-            PerfProfile::Balanced => &["schedutil", "walt", "interactive"],
-            PerfProfile::Performance | PerfProfile::Gaming => &["performance", "schedutil", "walt"],
+    }
+    // Sort clusters by max available frequency ascending (Little -> Big -> Prime)
+    clusters.sort_by_key(|c| c.avail_freqs.last().copied().unwrap_or(0));
+    let n_clusters = clusters.len();
+    for (i, c) in clusters.iter_mut().enumerate() {
+        c.id = i;
+        let tier = match (n_clusters, i) {
+            (1, _) => "All Cores",
+            (2, 0) => "Little",
+            (2, 1) => "Big",
+            (3, 0) => "Little",
+            (3, 1) => "Big",
+            (3, 2) => "Prime",
+            (_, 0) => "Little",
+            (n, x) if x == n - 1 => "Prime",
+            _ => "Mid",
         };
-        if let Some(gov) = preferred
-            .iter()
-            .find(|g| c.available_governors.iter().any(|a| a == **g))
-        {
-            let g_path = format!("{}/scaling_governor", c.path);
-            if RootShell::write_node(&g_path, gov).is_ok() {
-                saved.insert(g_path, (*gov).to_string());
+        let cpu_range = if c.cpus.is_empty() {
+            format!("Policy {}", i)
+        } else if c.cpus.len() == 1 {
+            format!("CPU {}", c.cpus[0])
+        } else {
+            format!("CPU {}-{}", c.cpus[0], c.cpus[c.cpus.len() - 1])
+        };
+        c.label = format!("Cluster {} ({}) · {}", i, tier, cpu_range);
+    }
+    snap.clusters = clusters;
+
+    // 3. Discover GPU (Adreno / Mali / Devfreq)
+    snap.gpu = discover_gpu(shell);
+
+    // 4. Discover Battery extra controls
+    let bat_ctrl_cmd = "\
+        for p in /sys/kernel/fast_charge/force_fast_charge /sys/class/power_supply/battery/fast_charge; do\n\
+          [ -f \"$p\" ] && echo \"FC=$p\" && break\n\
+        done\n\
+        for p in /sys/class/power_supply/battery/charging_enabled /sys/class/power_supply/battery/input_suspend; do\n\
+          [ -f \"$p\" ] && echo \"CC=$p\" && break\n\
+        done";
+    let bc = shell.exec(bat_ctrl_cmd);
+    for line in bc.stdout.lines() {
+        if let Some(p) = line.strip_prefix("FC=") {
+            snap.battery.fast_charge_path = Some(p.trim().to_string());
+        } else if let Some(p) = line.strip_prefix("CC=") {
+            snap.battery.charge_ctrl_path = Some(p.trim().to_string());
+        }
+    }
+
+    // 5. Discover Block Devices (I/O)
+    let io_cmd = "\
+        for d in /sys/block/sda /sys/block/sdb /sys/block/sde /sys/block/mmcblk0 /sys/block/dm-0; do\n\
+          [ -f \"$d/queue/scheduler\" ] || continue\n\
+          name=$(basename \"$d\")\n\
+          printf 'BLK|%s|%s|%s\\n' \"$name\" \"$(cat \"$d/queue/scheduler\" 2>/dev/null)\" \"$(cat \"$d/queue/read_ahead_kb\" 2>/dev/null)\"\n\
+        done";
+    let io_res = shell.exec(io_cmd);
+    for line in io_res.stdout.lines() {
+        if let Some(rest) = line.strip_prefix("BLK|") {
+            let parts: Vec<&str> = rest.splitn(3, '|').collect();
+            if parts.len() == 3 {
+                let name = parts[0].trim().to_string();
+                let (sched, avail) = parse_bracketed_list(parts[1]);
+                snap.blocks.push(BlockDevice {
+                    sched_path: format!("/sys/block/{}/queue/scheduler", name),
+                    ra_path: format!("/sys/block/{}/queue/read_ahead_kb", name),
+                    name,
+                    scheduler: sched,
+                    avail_schedulers: avail,
+                    read_ahead_kb: parts[2].trim().to_string(),
+                });
             }
         }
     }
 
-    if snap.gpu.supported && !snap.gpu.available_freqs_hz.is_empty() {
-        let g_idx = match profile {
-            PerfProfile::Battery => 0,
-            PerfProfile::Balanced => snap.gpu.available_freqs_hz.len() / 2,
-            PerfProfile::Performance | PerfProfile::Gaming => snap.gpu.available_freqs_hz.len() - 1,
-        };
-        let gp = format!("{}/max_freq", snap.gpu.devfreq_path);
-        let gv = snap.gpu.available_freqs_hz[g_idx].to_string();
-        if RootShell::write_node(&gp, &gv).is_ok() {
-            saved.insert(gp, gv);
+    // 6. Discover KCAL
+    snap.kcal = discover_kcal(shell);
+
+    // 7. Discover Wakelocks
+    snap.wakelocks = discover_wakelocks(shell);
+
+    // Initial live refresh (strictly read-only!)
+    refresh_live(shell, &mut snap);
+    refresh_cluster_tunables(shell, &mut snap);
+    snap
+}
+
+fn discover_gpu(shell: &mut RootShell) -> GpuInfo {
+    let mut gpu = GpuInfo::default();
+    // Try Adreno kgsl-3d0 first
+    let adreno = shell.exec(
+        "if [ -d /sys/class/kgsl/kgsl-3d0 ]; then\n\
+           echo 'FOUND=adreno'\n\
+           printf 'FREQS=%s\\n' \"$(cat /sys/class/kgsl/kgsl-3d0/devfreq/available_frequencies 2>/dev/null || cat /sys/class/kgsl/kgsl-3d0/gpu_available_frequencies 2>/dev/null)\"\n\
+           printf 'GOVS=%s\\n' \"$(cat /sys/class/kgsl/kgsl-3d0/devfreq/available_governors 2>/dev/null)\"\n\
+         else\n\
+           for d in /sys/class/devfreq/*gpu* /sys/class/devfreq/*mali* /sys/class/devfreq/*kgsl*; do\n\
+             [ -d \"$d\" ] || continue\n\
+             echo \"FOUND=devfreq:$d\"\n\
+             printf 'FREQS=%s\\n' \"$(cat \"$d/available_frequencies\" 2>/dev/null)\"\n\
+             printf 'GOVS=%s\\n' \"$(cat \"$d/available_governors\" 2>/dev/null)\"\n\
+             break\n\
+           done\n\
+         fi",
+    );
+
+    let mut found_kind = String::new();
+    for line in adreno.stdout.lines() {
+        if let Some(v) = line.strip_prefix("FOUND=") {
+            found_kind = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("FREQS=") {
+            let mut f: Vec<u64> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse::<u64>().ok())
+                .collect();
+            f.sort_unstable();
+            f.dedup();
+            gpu.avail_freqs = f;
+        } else if let Some(v) = line.strip_prefix("GOVS=") {
+            gpu.avail_governors = v.split_whitespace().map(|s| s.to_string()).collect();
         }
     }
-    format!("Profil diterapkan ke {} cluster CPU & GPU.", ok)
-}
 
-pub fn drop_ram_caches() -> Result<String, String> {
-    RootShell::fast_run("sync && echo 3 > /proc/sys/vm/drop_caches")?;
-    Ok("Cache RAM berhasil dibersihkan (drop_caches=3).".into())
-}
-
-pub fn configure_zram(size_mb: u64, algo: &str) -> Result<String, String> {
-    let bytes = size_mb.clamp(256, 8192) * 1024 * 1024;
-    let safe_algo: String = algo
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let cmd = format!(
-        "swapoff /dev/block/zram0 2>/dev/null || true; \
-         echo 1 > /sys/block/zram0/reset; \
-         echo \"{a}\" > /sys/block/zram0/comp_algorithm; \
-         echo \"{b}\" > /sys/block/zram0/disksize; \
-         mkswap /dev/block/zram0 >/dev/null && swapon /dev/block/zram0",
-        a = safe_algo,
-        b = bytes
-    );
-    RootShell::exec_isolated(&cmd)?;
-    Ok(format!("ZRAM berhasil diatur ke {} MB ({}).", size_mb, safe_algo))
-}
-
-pub fn sync_boot_script(
-    enabled: bool,
-    delay_sec: u32,
-    tweaks: &HashMap<String, String>,
-) -> Result<String, String> {
-    let script_path = "/data/adb/service.d/kernelpulse_boot.sh";
-    if !enabled {
-        let _ = RootShell::fast_run(&format!("rm -f \"{}\"", script_path));
-        return Ok("Apply on Boot dimatikan & script boot dihapus.".into());
+    if found_kind == "adreno" {
+        gpu.present = true;
+        gpu.vendor = "Qualcomm Adreno".to_string();
+        gpu.cur_path = "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq".to_string();
+        gpu.min_path = "/sys/class/kgsl/kgsl-3d0/devfreq/min_freq".to_string();
+        gpu.max_path = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq".to_string();
+        gpu.gov_path = "/sys/class/kgsl/kgsl-3d0/devfreq/governor".to_string();
+        gpu.busy_path = "/sys/class/kgsl/kgsl-3d0/gpubusy".to_string();
+        gpu.freq_is_hz = true;
+    } else if let Some(path) = found_kind.strip_prefix("devfreq:") {
+        gpu.present = true;
+        gpu.vendor = if path.contains("mali") {
+            "ARM Mali".to_string()
+        } else {
+            "Devfreq GPU".to_string()
+        };
+        gpu.cur_path = format!("{}/cur_freq", path);
+        gpu.min_path = format!("{}/min_freq", path);
+        gpu.max_path = format!("{}/max_freq", path);
+        gpu.gov_path = format!("{}/governor", path);
+        gpu.busy_path = format!("{}/load", path);
+        gpu.freq_is_hz = gpu.avail_freqs.last().copied().unwrap_or(0) > 10_000_000;
     }
-    let mut body = format!(
-        "#!/system/bin/sh\n# KernelPulse Rust v2 Auto-Boot\nsleep {}\n",
-        delay_sec.clamp(15, 120)
+    gpu
+}
+
+fn discover_kcal(shell: &mut RootShell) -> KcalInfo {
+    let mut k = KcalInfo::default();
+    let res = shell.exec(
+        "for d in /sys/devices/platform/kcal_ctrl.0 /sys/module/msm_drm/parameters; do\n\
+           if [ -f \"$d/kcal\" ]; then\n\
+             echo \"BASE=$d\"\n\
+             printf 'RGB=%s\\n' \"$(cat \"$d/kcal\" 2>/dev/null)\"\n\
+             printf 'SAT=%s\\n' \"$(cat \"$d/kcal_sat\" 2>/dev/null)\"\n\
+             printf 'VAL=%s\\n' \"$(cat \"$d/kcal_val\" 2>/dev/null)\"\n\
+             printf 'CONT=%s\\n' \"$(cat \"$d/kcal_cont\" 2>/dev/null)\"\n\
+             printf 'EN=%s\\n' \"$(cat \"$d/kcal_enable\" 2>/dev/null)\"\n\
+             break\n\
+           fi\n\
+         done",
     );
-    for (p, v) in tweaks {
-        if is_safe_kernel_path(p) {
-            let sv = v.replace('\'', "'\\''");
-            body.push_str(&format!(
-                "[ -e \"{p}\" ] && chmod 644 \"{p}\" 2>/dev/null && printf '%s' '{v}' > \"{p}\"\n",
-                p = p,
-                v = sv
+    for line in res.stdout.lines() {
+        if let Some(v) = line.strip_prefix("BASE=") {
+            k.present = true;
+            k.base_path = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("RGB=") {
+            let nums: Vec<u32> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse::<u32>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                k.r = nums[0];
+                k.g = nums[1];
+                k.b = nums[2];
+            }
+        } else if let Some(v) = line.strip_prefix("SAT=") {
+            k.sat = v.trim().parse().unwrap_or(255);
+        } else if let Some(v) = line.strip_prefix("VAL=") {
+            k.val = v.trim().parse().unwrap_or(255);
+        } else if let Some(v) = line.strip_prefix("CONT=") {
+            k.cont = v.trim().parse().unwrap_or(255);
+        } else if let Some(v) = line.strip_prefix("EN=") {
+            k.enabled = v.trim() == "1";
+        }
+    }
+    if k.present && k.r == 0 && k.g == 0 && k.b == 0 {
+        k.r = 256;
+        k.g = 256;
+        k.b = 256;
+    }
+    k
+}
+
+fn discover_wakelocks(shell: &mut RootShell) -> Vec<WakelockItem> {
+    let candidates = [
+        ("IPA_WS (Modem)", "/sys/module/wakeup/parameters/enable_ipa_ws"),
+        ("SensorHub (QCOM)", "/sys/module/wakeup/parameters/enable_qcom_rx_wakelock_ws"),
+        ("WLAN RX", "/sys/module/wakeup/parameters/enable_wlan_rx_wake_ws"),
+        ("WLAN Ctrl", "/sys/module/wakeup/parameters/enable_wlan_ctrl_wake_ws"),
+        ("WLAN ExtScan", "/sys/module/wakeup/parameters/enable_wlan_extscan_wl_ws"),
+        ("Bluetooth Bluesleep", "/sys/module/wakeup/parameters/enable_bluesleep_ws"),
+        ("Netlink", "/sys/module/wakeup/parameters/enable_netlink_ws"),
+        ("TimerFD", "/sys/module/wakeup/parameters/enable_timerfd_ws"),
+    ];
+    let mut cmd = String::new();
+    for (name, path) in &candidates {
+        cmd.push_str(&format!(
+            "[ -f {p} ] && printf 'WL|{n}|{p}|%s\\n' \"$(cat {p} 2>/dev/null)\"\n",
+            p = shell_escape(path),
+            n = name
+        ));
+    }
+    let res = shell.exec(&cmd);
+    let mut out = Vec::new();
+    for line in res.stdout.lines() {
+        if let Some(rest) = line.strip_prefix("WL|") {
+            let parts: Vec<&str> = rest.splitn(3, '|').collect();
+            if parts.len() == 3 {
+                let val = parts[2].trim();
+                // On kernel wakeup parameters: 'N' or '0' means blocked
+                let blocked = val.eq_ignore_ascii_case("N") || val == "0";
+                out.push(WakelockItem {
+                    name: parts[0].to_string(),
+                    path: parts[1].to_string(),
+                    blocked,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub fn refresh_cluster_tunables(shell: &mut RootShell, snap: &mut DeviceSnapshot) {
+    for c in &mut snap.clusters {
+        let gov_dir = format!("{}/{}", c.policy_path, c.governor);
+        let cmd = format!(
+            "if [ -d {d} ]; then\n\
+               for f in {d}/*; do\n\
+                 [ -f \"$f\" ] && [ -r \"$f\" ] || continue\n\
+                 val=$(head -n 1 \"$f\" 2>/dev/null)\n\
+                 [ ${{#val}} -le 48 ] && printf 'TUN|%s|%s|%s\\n' \"$(basename \"$f\")\" \"$f\" \"$val\"\n\
+               done\n\
+             fi",
+            d = shell_escape(&gov_dir)
+        );
+        let res = shell.exec(&cmd);
+        let mut tuns = Vec::new();
+        for line in res.stdout.lines() {
+            if let Some(rest) = line.strip_prefix("TUN|") {
+                let parts: Vec<&str> = rest.splitn(3, '|').collect();
+                if parts.len() == 3 {
+                    tuns.push((
+                        parts[0].to_string(),
+                        parts[1].to_string(),
+                        parts[2].trim().to_string(),
+                    ));
+                }
+            }
+        }
+        c.tunables = tuns;
+    }
+}
+
+pub fn refresh_live(shell: &mut RootShell, snap: &mut DeviceSnapshot) {
+    // 1. Live CPU clusters + cores + /proc/stat + uptime
+    let mut cmd = String::from(
+        "printf 'STAT=%s\\n' \"$(head -n 1 /proc/stat 2>/dev/null)\"\n\
+         printf 'UP=%s\\n' \"$(cat /proc/uptime 2>/dev/null)\"\n",
+    );
+    for (idx, c) in snap.clusters.iter().enumerate() {
+        cmd.push_str(&format!(
+            "printf 'CL|{i}|%s|%s|%s|%s\\n' \
+             \"$(cat {p}/scaling_cur_freq 2>/dev/null)\" \
+             \"$(cat {p}/scaling_min_freq 2>/dev/null)\" \
+             \"$(cat {p}/scaling_max_freq 2>/dev/null)\" \
+             \"$(cat {p}/scaling_governor 2>/dev/null)\"\n",
+            i = idx,
+            p = c.policy_path
+        ));
+    }
+    cmd.push_str(
+        "for c in /sys/devices/system/cpu/cpu[0-9]*; do\n\
+           id=${c##*/cpu}\n\
+           case \"$id\" in ''|*[!0-9]*) continue;; esac\n\
+           on=$(cat \"$c/online\" 2>/dev/null || echo 1)\n\
+           fr=$(cat \"$c/cpufreq/scaling_cur_freq\" 2>/dev/null || echo 0)\n\
+           printf 'CORE|%s|%s|%s\\n' \"$id\" \"$on\" \"$fr\"\n\
+         done\n",
+    );
+
+    if snap.gpu.present {
+        cmd.push_str(&format!(
+            "printf 'GPU|%s|%s|%s|%s|%s\\n' \
+             \"$(cat {cur} 2>/dev/null)\" \
+             \"$(cat {min} 2>/dev/null)\" \
+             \"$(cat {max} 2>/dev/null)\" \
+             \"$(cat {gov} 2>/dev/null)\" \
+             \"$(cat {busy} 2>/dev/null)\"\n",
+            cur = snap.gpu.cur_path,
+            min = snap.gpu.min_path,
+            max = snap.gpu.max_path,
+            gov = snap.gpu.gov_path,
+            busy = snap.gpu.busy_path
+        ));
+    }
+
+    // Battery
+    cmd.push_str(
+        "B=/sys/class/power_supply/battery\n\
+         printf 'BAT|%s|%s|%s|%s|%s|%s\\n' \
+           \"$(cat $B/capacity 2>/dev/null)\" \
+           \"$(cat $B/status 2>/dev/null)\" \
+           \"$(cat $B/temp 2>/dev/null)\" \
+           \"$(cat $B/voltage_now 2>/dev/null)\" \
+           \"$(cat $B/current_now 2>/dev/null)\" \
+           \"$(cat $B/health 2>/dev/null)\"\n",
+    );
+    if let Some(ref fc) = snap.battery.fast_charge_path {
+        cmd.push_str(&format!("printf 'FCV=%s\\n' \"$(cat {} 2>/dev/null)\"\n", fc));
+    }
+    if let Some(ref cc) = snap.battery.charge_ctrl_path {
+        cmd.push_str(&format!("printf 'CCV=%s\\n' \"$(cat {} 2>/dev/null)\"\n", cc));
+    }
+
+    // RAM + ZRAM (live real-time readout!) + VM
+    cmd.push_str(
+        "awk '/^(MemTotal|MemAvailable|Cached):/ {printf \"MEM|%s|%s\\n\", $1, $2}' /proc/meminfo 2>/dev/null\n\
+         if [ -d /sys/block/zram0 ]; then\n\
+           echo 'ZRAM_PRESENT=1'\n\
+           printf 'ZRAM_DS=%s\\n' \"$(cat /sys/block/zram0/disksize 2>/dev/null)\"\n\
+           printf 'ZRAM_MM=%s\\n' \"$(cat /sys/block/zram0/mm_stat 2>/dev/null)\"\n\
+           printf 'ZRAM_ALG=%s\\n' \"$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)\"\n\
+           printf 'ZRAM_SWP=%s\\n' \"$(grep zram0 /proc/swaps 2>/dev/null | head -n 1)\"\n\
+         else\n\
+           echo 'ZRAM_PRESENT=0'\n\
+         fi\n\
+         printf 'VM|%s|%s|%s|%s\\n' \
+           \"$(cat /proc/sys/vm/swappiness 2>/dev/null)\" \
+           \"$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null)\" \
+           \"$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)\" \
+           \"$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null)\"\n",
+    );
+
+    // Top thermal zones (limit 10 meaningful zones)
+    cmd.push_str(
+        "for z in /sys/class/thermal/thermal_zone*; do\n\
+           [ -f \"$z/temp\" ] || continue\n\
+           t=$(cat \"$z/temp\" 2>/dev/null)\n\
+           ty=$(cat \"$z/type\" 2>/dev/null)\n\
+           case \"$t\" in ''|*[!0-9-]*) continue;; esac\n\
+           [ \"$t\" -gt 10000 ] && [ \"$t\" -lt 130000 ] && printf 'TH|%s|%s\\n' \"$ty\" \"$t\"\n\
+         done | head -n 12\n",
+    );
+
+    let res = shell.exec(&cmd);
+    let mut cores = Vec::new();
+    let mut thermals = Vec::new();
+
+    for line in res.stdout.lines() {
+        if let Some(v) = line.strip_prefix("STAT=") {
+            // cpu user nice system idle iowait irq softirq steal
+            let nums: Vec<u64> = v
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.parse::<u64>().ok())
+                .collect();
+            if nums.len() >= 4 {
+                let idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                let total: u64 = nums.iter().sum();
+                if snap.prev_cpu_total > 0 && total > snap.prev_cpu_total {
+                    let dt = (total - snap.prev_cpu_total) as f32;
+                    let di = idle.saturating_sub(snap.prev_cpu_idle) as f32;
+                    snap.cpu_load_pct = ((dt - di) / dt * 100.0).clamp(0.0, 100.0);
+                }
+                snap.prev_cpu_total = total;
+                snap.prev_cpu_idle = idle;
+            }
+        } else if let Some(v) = line.strip_prefix("UP=") {
+            if let Some(secs_f) = v.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                let secs = secs_f as u64;
+                let h = secs / 3600;
+                let m = (secs % 3600) / 60;
+                snap.system.uptime = format!("{}j {}m", h, m);
+            }
+        } else if let Some(rest) = line.strip_prefix("CL|") {
+            let p: Vec<&str> = rest.splitn(5, '|').collect();
+            if p.len() == 5 {
+                if let Ok(idx) = p[0].parse::<usize>() {
+                    if let Some(cl) = snap.clusters.get_mut(idx) {
+                        cl.cur_freq = p[1].trim().parse().unwrap_or(cl.cur_freq);
+                        cl.min_freq = p[2].trim().parse().unwrap_or(cl.min_freq);
+                        cl.max_freq = p[3].trim().parse().unwrap_or(cl.max_freq);
+                        let g = p[4].trim();
+                        if !g.is_empty() {
+                            cl.governor = g.to_string();
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("CORE|") {
+            let p: Vec<&str> = rest.splitn(3, '|').collect();
+            if p.len() == 3 {
+                if let Ok(id) = p[0].parse::<usize>() {
+                    cores.push(CoreInfo {
+                        id,
+                        online: p[1].trim() != "0",
+                        cur_freq: p[2].trim().parse().unwrap_or(0),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("GPU|") {
+            let p: Vec<&str> = rest.splitn(5, '|').collect();
+            if p.len() == 5 {
+                snap.gpu.cur_freq = p[0].trim().parse().unwrap_or(snap.gpu.cur_freq);
+                snap.gpu.min_freq = p[1].trim().parse().unwrap_or(snap.gpu.min_freq);
+                snap.gpu.max_freq = p[2].trim().parse().unwrap_or(snap.gpu.max_freq);
+                let g = p[3].trim();
+                if !g.is_empty() {
+                    snap.gpu.governor = g.to_string();
+                }
+                let busy_nums: Vec<f32> = p[4]
+                    .split_whitespace()
+                    .filter_map(|x| x.parse::<f32>().ok())
+                    .collect();
+                if busy_nums.len() >= 2 && busy_nums[1] > 0.0 {
+                    snap.gpu.busy_pct = Some((busy_nums[0] / busy_nums[1] * 100.0).clamp(0.0, 100.0));
+                } else if busy_nums.len() == 1 {
+                    snap.gpu.busy_pct = Some(busy_nums[0].clamp(0.0, 100.0));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("BAT|") {
+            let p: Vec<&str> = rest.splitn(6, '|').collect();
+            if p.len() == 6 {
+                snap.battery.level = p[0].trim().parse().unwrap_or(snap.battery.level);
+                let st = p[1].trim();
+                if !st.is_empty() {
+                    snap.battery.status = st.to_string();
+                }
+                if let Ok(t) = p[2].trim().parse::<f32>() {
+                    snap.battery.temp_c = if t > 100.0 { t / 10.0 } else { t };
+                }
+                if let Ok(v) = p[3].trim().parse::<f32>() {
+                    snap.battery.voltage_mv = if v > 10_000.0 { v / 1000.0 } else { v };
+                }
+                if let Ok(c) = p[4].trim().parse::<f32>() {
+                    // Normalize uA -> mA cleanly
+                    snap.battery.current_ma = if c.abs() > 20_000.0 { c / 1000.0 } else { c };
+                }
+                let h = p[5].trim();
+                if !h.is_empty() {
+                    snap.battery.health = h.to_string();
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("FCV=") {
+            snap.battery.fast_charge_on = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("CCV=") {
+            if let Some(ref p) = snap.battery.charge_ctrl_path {
+                if p.contains("input_suspend") {
+                    snap.battery.charging_enabled = v.trim() == "0";
+                } else {
+                    snap.battery.charging_enabled = v.trim() != "0";
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("MEM|") {
+            let p: Vec<&str> = rest.splitn(2, '|').collect();
+            if p.len() == 2 {
+                let kb = p[1].trim().parse::<u64>().unwrap_or(0);
+                match p[0].trim() {
+                    "MemTotal:" => snap.ram.total_mb = kb / 1024,
+                    "MemAvailable:" => snap.ram.available_mb = kb / 1024,
+                    "Cached:" => snap.ram.cached_mb = kb / 1024,
+                    _ => {}
+                }
+            }
+        } else if let Some(v) = line.strip_prefix("ZRAM_PRESENT=") {
+            snap.zram.present = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("ZRAM_DS=") {
+            let bytes = v.trim().parse::<u64>().unwrap_or(0);
+            snap.zram.disksize_mb = bytes / (1024 * 1024);
+        } else if let Some(v) = line.strip_prefix("ZRAM_MM=") {
+            let nums: Vec<f64> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse::<f64>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                snap.zram.orig_data_mb = (nums[0] / (1024.0 * 1024.0)) as f32;
+                snap.zram.compr_data_mb = (nums[1] / (1024.0 * 1024.0)) as f32;
+                snap.zram.mem_used_mb = (nums[2] / (1024.0 * 1024.0)) as f32;
+                snap.zram.comp_ratio = if snap.zram.compr_data_mb > 0.1 {
+                    snap.zram.orig_data_mb / snap.zram.compr_data_mb
+                } else {
+                    0.0
+                };
+            }
+        } else if let Some(v) = line.strip_prefix("ZRAM_ALG=") {
+            let (alg, avail) = parse_bracketed_list(v);
+            snap.zram.algorithm = alg;
+            snap.zram.avail_algorithms = avail;
+        } else if let Some(v) = line.strip_prefix("ZRAM_SWP=") {
+            let cols: Vec<&str> = v.split_whitespace().collect();
+            if cols.len() >= 4 {
+                snap.zram.is_active = true;
+                let used_kb = cols[3].parse::<f32>().unwrap_or(0.0);
+                snap.zram.swap_used_mb = used_kb / 1024.0;
+            } else {
+                snap.zram.is_active = false;
+                snap.zram.swap_used_mb = 0.0;
+            }
+        } else if let Some(rest) = line.strip_prefix("VM|") {
+            let p: Vec<&str> = rest.splitn(4, '|').collect();
+            if p.len() == 4 {
+                snap.zram.swappiness = p[0].trim().to_string();
+                snap.zram.vfs_cache_pressure = p[1].trim().to_string();
+                snap.zram.dirty_ratio = p[2].trim().to_string();
+                snap.zram.dirty_bg_ratio = p[3].trim().to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("TH|") {
+            let p: Vec<&str> = rest.splitn(2, '|').collect();
+            if p.len() == 2 {
+                if let Ok(raw) = p[1].trim().parse::<f32>() {
+                    thermals.push(ThermalZone {
+                        name: p[0].trim().to_string(),
+                        temp_c: raw / 1000.0,
+                    });
+                }
+            }
+        }
+    }
+
+    snap.ram.used_mb = snap.ram.total_mb.saturating_sub(snap.ram.available_mb);
+    cores.sort_by_key(|c| c.id);
+    if !cores.is_empty() {
+        snap.cores = cores;
+    }
+    if !thermals.is_empty() {
+        thermals.sort_by(|a, b| {
+            b.temp_c
+                .partial_cmp(&a.temp_c)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        snap.thermals = thermals;
+    }
+}
+
+pub fn apply_zram_config(shell: &mut RootShell, size_mb: u64, algo: &str) -> Result<String, String> {
+    if !shell.is_rooted {
+        return Err("Butuh akses Root untuk mengubah ZRAM".to_string());
+    }
+    if size_mb == 0 {
+        let cmd = "swapoff /dev/block/zram0 2>/dev/null; echo 1 > /sys/block/zram0/reset 2>/dev/null; echo OK";
+        let res = shell.exec_with_stderr(cmd);
+        if res.stdout.contains("OK") {
+            return Ok("ZRAM dimatikan (0 MB)".to_string());
+        }
+        return Err(format!("Gagal mematikan ZRAM: {}", res.stdout));
+    }
+
+    let bytes = size_mb * 1024 * 1024;
+    let alg_esc = shell_escape(algo);
+    let cmd = format!(
+        "swapoff /dev/block/zram0 2>/dev/null\n\
+         echo 1 > /sys/block/zram0/reset\n\
+         if [ -n {alg} ]; then echo {alg} > /sys/block/zram0/comp_algorithm 2>/dev/null; fi\n\
+         echo {bytes} > /sys/block/zram0/disksize || exit 3\n\
+         mkswap /dev/block/zram0 >/dev/null 2>&1 || exit 4\n\
+         swapon /dev/block/zram0 || exit 5\n\
+         echo ZRAM_DONE",
+        alg = alg_esc,
+        bytes = bytes
+    );
+    let res = shell.exec_with_stderr(&cmd);
+    if res.stdout.contains("ZRAM_DONE") {
+        Ok(format!("ZRAM aktif: {} MB ({})", size_mb, algo))
+    } else {
+        Err(format!("Gagal set ZRAM (code {}): {}", res.exit_code, res.stdout))
+    }
+}
+
+pub fn save_boot_script(
+    shell: &mut RootShell,
+    tweaks: &BTreeMap<String, String>,
+    zram_cfg: Option<(u64, String)>,
+) -> Result<String, String> {
+    if !shell.is_rooted {
+        return Err("Butuh akses Root untuk Apply on Boot".to_string());
+    }
+    let mut script = String::from(
+        "#!/system/bin/sh\n\
+         # Generated by KernelPulse Rust v3\n\
+         sleep 20\n",
+    );
+    if let Some((mb, ref algo)) = zram_cfg {
+        if mb == 0 {
+            script.push_str("swapoff /dev/block/zram0 2>/dev/null\necho 1 > /sys/block/zram0/reset\n");
+        } else {
+            let bytes = mb * 1024 * 1024;
+            script.push_str(&format!(
+                "swapoff /dev/block/zram0 2>/dev/null\n\
+                 echo 1 > /sys/block/zram0/reset\n\
+                 echo {} > /sys/block/zram0/comp_algorithm 2>/dev/null\n\
+                 echo {} > /sys/block/zram0/disksize\n\
+                 mkswap /dev/block/zram0 >/dev/null 2>&1\n\
+                 swapon /dev/block/zram0\n",
+                shell_escape(algo),
+                bytes
             ));
         }
     }
+    for (path, val) in tweaks {
+        script.push_str(&format!(
+            "chmod 644 {p} 2>/dev/null; printf '%s' {v} > {p} 2>/dev/null\n",
+            p = shell_escape(path),
+            v = shell_escape(val)
+        ));
+    }
+
     let cmd = format!(
-        "mkdir -p /data/adb/service.d && cat << 'EOF_KP' > \"{p}\"\n{b}EOF_KP\nchmod 755 \"{p}\"",
-        p = script_path,
-        b = body
+        "mkdir -p /data/adb/service.d && cat << 'KP_EOF' > {bp}\n{body}KP_EOF\nchmod 755 {bp}",
+        bp = BOOT_SCRIPT_PATH,
+        body = script
     );
-    RootShell::fast_run(&cmd)?;
-    Ok(format!("Apply on Boot aktif ({} tweak, delay {} dtk).", tweaks.len(), delay_sec))
+    let res = shell.exec_with_stderr(&cmd);
+    if res.exit_code == 0 {
+        Ok(format!("Tersimpan ke {} ({} tweak)", BOOT_SCRIPT_PATH, tweaks.len()))
+    } else {
+        Err(format!("Gagal menulis script boot: {}", res.stdout))
+    }
 }
 
-pub fn export_profile_json(path: &str, profile: &SavedProfileJson) -> Result<String, String> {
+pub fn remove_boot_script(shell: &mut RootShell) -> Result<String, String> {
+    if !shell.is_rooted {
+        return Err("Butuh akses Root".to_string());
+    }
+    let res = shell.exec(&format!("rm -f {}", BOOT_SCRIPT_PATH));
+    if res.exit_code == 0 {
+        Ok("Apply on Boot dinonaktifkan & script dihapus".to_string())
+    } else {
+        Err("Gagal menghapus script boot".to_string())
+    }
+}
+
+pub fn save_profile_json(
+    shell: &mut RootShell,
+    dir: &str,
+    profile: &KernelProfile,
+) -> Result<String, String> {
+    let safe_name: String = profile
+        .name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let fname = if safe_name.is_empty() {
+        "kernelpulse_profile".to_string()
+    } else {
+        safe_name
+    };
+    let full_path = format!("{}/{}.json", dir.trim_end_matches('/'), fname);
     let json = serde_json::to_string_pretty(profile).map_err(|e| e.to_string())?;
-    let cmd = format!("cat << 'EOF_JSON' > \"{}\"\n{}\nEOF_JSON", path, json);
-    RootShell::fast_run(&cmd)?;
-    Ok(format!("Profil diekspor ke {}", path))
+    let cmd = format!(
+        "mkdir -p {d} && cat << 'KP_JSON_EOF' > {p}\n{j}\nKP_JSON_EOF",
+        d = shell_escape(dir),
+        p = shell_escape(&full_path),
+        j = json
+    );
+    let res = shell.exec_with_stderr(&cmd);
+    if res.exit_code == 0 {
+        Ok(format!("Profil disimpan: {}", full_path))
+    } else {
+        Err(format!("Gagal simpan profil: {}", res.stdout))
+    }
 }
 
-pub fn import_profile_json(path: &str, apply_now: bool) -> Result<(SavedProfileJson, String), String> {
-    let raw = RootShell::fast_run(&format!("cat \"{}\"", path))?;
-    let parsed: SavedProfileJson =
-        serde_json::from_str(&raw).map_err(|e| format!("JSON tidak valid: {}", e))?;
-    let mut applied = 0;
-    if apply_now {
-        for (k, v) in &parsed.tweaks {
-            if RootShell::write_node(k, v).is_ok() {
-                applied += 1;
-            }
+pub fn load_profile_json(shell: &mut RootShell, path: &str) -> Result<KernelProfile, String> {
+    let raw = shell
+        .read_file(path)
+        .ok_or_else(|| format!("Gagal membaca file: {}", path))?;
+    serde_json::from_str::<KernelProfile>(&raw)
+        .map_err(|e| format!("Format JSON profil tidak valid: {}", e))
+}
+
+pub fn backup_boot_partition(shell: &mut RootShell, out_dir: &str) -> Result<String, String> {
+    if !shell.is_rooted {
+        return Err("Butuh akses Root untuk backup boot".to_string());
+    }
+    let cmd = format!(
+        "mkdir -p {d}\n\
+         SLOT=$(getprop ro.boot.slot_suffix 2>/dev/null)\n\
+         SRC=\"\"\n\
+         for c in \"/dev/block/by-name/boot$SLOT\" \"/dev/block/bootdevice/by-name/boot$SLOT\" \"/dev/block/by-name/boot\"; do\n\
+           if [ -e \"$c\" ]; then SRC=\"$c\"; break; fi\n\
+         done\n\
+         [ -z \"$SRC\" ] && echo 'ERR:Partisi boot tidak ditemukan' && exit 2\n\
+         TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo backup)\n\
+         OUT=\"{d_raw}/boot${{SLOT}}_${{TS}}.img\"\n\
+         dd if=\"$SRC\" of=\"$OUT\" bs=4096 2>&1 && echo \"OK:$OUT\"",
+        d = shell_escape(out_dir),
+        d_raw = out_dir.trim_end_matches('/')
+    );
+    let res = shell.exec_with_stderr(&cmd);
+    for line in res.stdout.lines() {
+        if let Some(p) = line.strip_prefix("OK:") {
+            return Ok(format!("Backup sukses: {}", p.trim()));
+        }
+        if let Some(e) = line.strip_prefix("ERR:") {
+            return Err(e.trim().to_string());
         }
     }
-    Ok((
-        parsed.clone(),
-        format!("Import sukses: {} tweak ({} diterapkan).", parsed.tweaks.len(), applied),
-    ))
+    Err(format!("Backup gagal: {}", res.stdout))
 }
 
-pub fn backup_partition(part_name: &str) -> Result<String, String> {
-    let slot = RootShell::fast_run("getprop ro.boot.slot_suffix").unwrap_or_default();
-    let candidates = [
-        format!("/dev/block/by-name/{}{}", part_name, slot.trim()),
-        format!("/dev/block/by-name/{}", part_name),
-        format!("/dev/block/bootdevice/by-name/{}{}", part_name, slot.trim()),
-    ];
-    let src = candidates
-        .iter()
-        .find(|p| RootShell::exists(p))
-        .ok_or_else(|| format!("Partisi {} tidak ditemukan.", part_name))?;
-    let dest = format!("/sdcard/Download/kp_backup_{}.img", part_name);
-    RootShell::exec_isolated(&format!("dd if=\"{}\" of=\"{}\" bs=4096", src, dest))?;
-    let sha = RootShell::exec_isolated(&format!("sha256sum \"{}\"", dest)).unwrap_or_default();
-    Ok(format!("Backup {} selesai: {}\n{}", part_name, dest, sha))
-}
-
-pub fn flash_anykernel_zip(zip_path: &str) -> Result<String, String> {
-    let safe = zip_path.replace('"', "\\\"");
-    let script = format!(
-        r#"
-set -e
-[ -f "{p}" ] || {{ echo "File ZIP tidak ditemukan: {p}"; exit 1; }}
-rm -rf /data/local/tmp/kp_ak3 && mkdir -p /data/local/tmp/kp_ak3
-unzip -o "{p}" "META-INF/com/google/android/update-binary" -d /data/local/tmp/kp_ak3 >/dev/null
-export BOOTMODE=true
-export OUTFD=1
-chmod 755 /data/local/tmp/kp_ak3/META-INF/com/google/android/update-binary
-sh /data/local/tmp/kp_ak3/META-INF/com/google/android/update-binary 3 1 "{p}"
-rm -rf /data/local/tmp/kp_ak3
-"#,
-        p = safe
+pub fn flash_anykernel3(shell: &mut RootShell, zip_path: &str) -> Result<String, String> {
+    if !shell.is_rooted {
+        return Err("Butuh akses Root untuk flash AnyKernel3".to_string());
+    }
+    let z_esc = shell_escape(zip_path);
+    let cmd = format!(
+        "TMP=/data/local/tmp/kp_ak3\n\
+         rm -rf \"$TMP\" && mkdir -p \"$TMP\"\n\
+         unzip -o {z} META-INF/com/google/android/update-binary -d \"$TMP\" >/dev/null 2>&1\n\
+         if [ ! -f \"$TMP/META-INF/com/google/android/update-binary\" ]; then\n\
+           rm -rf \"$TMP\"\n\
+           echo 'ERR: Bukan paket AnyKernel3 yang valid (update-binary tidak ada)'\n\
+           exit 2\n\
+         fi\n\
+         chmod 755 \"$TMP/META-INF/com/google/android/update-binary\"\n\
+         sh \"$TMP/META-INF/com/google/android/update-binary\" 3 1 {z}\n\
+         RC=$?\n\
+         rm -rf \"$TMP\"\n\
+         exit $RC",
+        z = z_esc
     );
-    RootShell::exec_isolated(&script)
+    let res = shell.exec_with_stderr(&cmd);
+    if res.exit_code == 0 {
+        Ok(res.stdout)
+    } else {
+        Err(if res.stdout.is_empty() {
+            format!("Flash gagal dengan kode {}", res.exit_code)
+        } else {
+            res.stdout
+        })
+    }
 }
