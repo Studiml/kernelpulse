@@ -32,9 +32,16 @@ jobs:
           yes | "$SDK_MANAGER" --licenses >/dev/null || true
           yes | "$SDK_MANAGER" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Buat Keystore Otomatis untuk Signing APK Release
+      - name: Siapkan Keystore Permanen untuk Signing APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f release.keystore ]; then
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > release.keystore
+            keytool -list -keystore release.keystore -storepass kernelpulse >/dev/null
+            echo "Berhasil memuat & memverifikasi release.keystore permanen dari GitHub Secrets."
+          elif [ ! -f release.keystore ]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 belum diset! Membuat keystore sementara."
             keytool -genkeypair -v \
               -keystore release.keystore \
               -alias kernelpulse \
