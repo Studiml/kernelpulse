@@ -174,7 +174,9 @@ fn run_batmon_loop(
     if shell.is_rooted {
         let _ = shell.exec(
             "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null; \
-             dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null",
+             dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
+             cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
+             cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
         );
     }
 
@@ -203,6 +205,8 @@ fn run_batmon_loop(
     let mut prev_charging: Option<bool> = None;
     let mut notif_posted = false;
     let mut last_saved_level: i32 = -1;
+    let mut last_pushed_level: i32 = -1;
+    let mut last_pushed_charging: Option<bool> = None;
     let start_instant = Instant::now();
 
     loop {
@@ -300,8 +304,11 @@ fn run_batmon_loop(
         let mut last_error: Option<String> = None;
         if let Some(ref br) = bridge {
             if cfg.enabled {
-                // Always post on first enable / config change / screen on / status change
-                let should_push = !notif_posted || cfg_dirty || clock.screen_on || do_reset;
+                // Always post on first enable / config change / screen on / reset / 1% step / charging toggle
+                let level_changed = raw.level != last_pushed_level;
+                let charge_changed = last_pushed_charging != Some(is_charging);
+                let should_push =
+                    !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed;
                 if should_push {
                     let sub = if is_charging {
                         "Charging Monitor"
@@ -318,7 +325,11 @@ fn run_batmon_loop(
                         is_charging,
                         cfg.accent_argb,
                     ) {
-                        Ok(()) => notif_posted = true,
+                        Ok(()) => {
+                            notif_posted = true;
+                            last_pushed_level = raw.level;
+                            last_pushed_charging = Some(is_charging);
+                        }
                         Err(e) => last_error = Some(e),
                     }
                 }
