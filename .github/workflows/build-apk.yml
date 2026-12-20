@@ -50,6 +50,16 @@ jobs:
               -dname "CN=KernelPulse, OU=Dev, O=KernelPulse, L=ID, S=ID, C=ID"
           fi
 
+      - name: Compile PulseForegroundService (Java -> DEX)
+        run: |
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          mkdir -p target/fg-classes target/fg-dex
+          javac -source 1.8 -target 1.8 -cp "$ANDROID_JAR" -d target/fg-classes \
+            android/java/com/kernelpulse/PulseForegroundService.java
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output target/fg-dex \
+            $(find target/fg-classes -name '*.class')
+
       - name: Build APK Android (ARM64 Release Signed)
         run: |
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
