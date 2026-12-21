@@ -30,9 +30,13 @@ jobs:
         shell: bash
         run: |
           set -e
-          SDK_MANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
-          yes | "$SDK_MANAGER" --licenses >/dev/null || true
-          yes | "$SDK_MANAGER" "platforms;android-34" "build-tools;34.0.0"
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ] || [ ! -d "$ANDROID_HOME/build-tools/34.0.0" ]; then
+            SDK_MANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+            set +o pipefail
+            (yes || true) | "$SDK_MANAGER" --licenses >/dev/null 2>&1 || true
+            (yes || true) | "$SDK_MANAGER" "platforms;android-34" "build-tools;34.0.0"
+            set -o pipefail
+          fi
 
       - name: Siapkan Keystore Permanen untuk Signing APK
         shell: bash
