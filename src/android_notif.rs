@@ -193,6 +193,58 @@ impl AndroidBridge {
         false
     }
 
+    /// Checks via Android NotificationManager.getActiveNotifications() whether NOTIF_ID
+    /// is still present in the status bar / notification shade.
+    pub fn is_notification_active(&self) -> Option<bool> {
+        let mut env = match self.vm.attach_current_thread() {
+            Ok(e) => e,
+            Err(_) => return None,
+        };
+        let res: jni::errors::Result<Option<bool>> = env.with_local_frame(24, |env| {
+            let svc = env.new_string("notification")?;
+            let nm = env
+                .call_method(
+                    self.activity.as_obj(),
+                    "getSystemService",
+                    "(Ljava/lang/String;)Ljava/lang/Object;",
+                    &[JValue::Object(svc.as_ref())],
+                )?
+                .l()?;
+            if nm.is_null() {
+                return Ok(None);
+            }
+            let active = env
+                .call_method(nm, "getActiveNotifications", "()[Landroid/service/notification/StatusBarNotification;", &[])?
+                .l()?;
+            if active.is_null() {
+                return Ok(Some(false));
+            }
+            let arr: jni::sys::jobjectArray = active.into_raw() as jni::sys::jobjectArray;
+            let len = env.get_array_length(arr)?;
+            let mut found = false;
+            for i in 0..len {
+                let sbn = env.get_object_array_element(arr, i)?;
+                if sbn.is_null() {
+                    continue;
+                }
+                let id = env.call_method(&sbn, "getId", "()I", &[])?.i()?;
+                if id == NOTIF_ID {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Some(found))
+        });
+
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = env.exception_clear();
+                None
+            }
+        }
+    }
+
     /// Posts or updates the silent ongoing FKM-style battery monitor notification.
     pub fn post_notification(
         &self,
@@ -492,6 +544,10 @@ pub struct AndroidBridge;
 #[cfg(not(target_os = "android"))]
 impl AndroidBridge {
     pub fn sample_clock_and_screen(&self) -> Option<ClockSample> {
+        None
+    }
+
+    pub fn is_notification_active(&self) -> Option<bool> {
         None
     }
 

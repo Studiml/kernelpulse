@@ -350,12 +350,22 @@ fn run_batmon_loop(
         let mut last_error: Option<String> = None;
         if let Some(ref br) = bridge {
             if cfg.enabled {
-                // Always post on first enable / config change / screen on / reset / 1% step / charging toggle
+                // Auto-detect if user swiped/dismissed the notification from the shade
+                let notif_missing = if notif_posted {
+                    matches!(br.is_notification_active(), Some(false))
+                } else {
+                    true
+                };
+                if notif_missing {
+                    notif_posted = false;
+                }
+
+                // Always post on first enable / swiped away / config change / screen on / reset / 1% step / charging toggle
                 let level_changed = raw.level != last_pushed_level;
                 let charge_changed = last_pushed_charging != Some(is_charging);
                 let periodic_refresh = (loop_tick % 4) == 0;
                 let should_push =
-                    !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
+                    notif_missing || !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
                 if should_push {
                     let sub = if is_charging {
                         "Charging Monitor"
