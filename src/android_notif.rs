@@ -178,19 +178,67 @@ impl AndroidBridge {
 
     fn try_post_via_foreground_service(
         &self,
-        _env: &mut jni::JNIEnv<'_>,
-        _title: &str,
-        _compact_text: &str,
-        _big_text: &str,
-        _sub_text: &str,
-        _charging: bool,
-        _accent_argb: u32,
+        env: &mut jni::JNIEnv<'_>,
+        title: &str,
+        compact_text: &str,
+        big_text: &str,
+        sub_text: &str,
+        charging: bool,
+        accent_argb: u32,
     ) -> bool {
-        false
+        let res: jni::errors::Result<()> = env.with_local_frame(32, |env| {
+            let j_title = env.new_string(title)?;
+            let j_compact = env.new_string(compact_text)?;
+            let j_big = env.new_string(big_text)?;
+            let j_sub = env.new_string(sub_text)?;
+            let charging_bool: jni::sys::jboolean = if charging { 1 } else { 0 };
+
+            env.call_static_method(
+                "com/kernelpulse/PulseForegroundService",
+                "startOrUpdate",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V",
+                &[
+                    JValue::Object(self.activity.as_obj()),
+                    JValue::Object(j_title.as_ref()),
+                    JValue::Object(j_compact.as_ref()),
+                    JValue::Object(j_big.as_ref()),
+                    JValue::Object(j_sub.as_ref()),
+                    JValue::Bool(charging_bool),
+                    JValue::Int(accent_argb as i32),
+                ],
+            )?
+            .v()?;
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
     }
 
-    fn try_stop_foreground_service(&self, _env: &mut jni::JNIEnv<'_>) -> bool {
-        false
+    fn try_stop_foreground_service(&self, env: &mut jni::JNIEnv<'_>) -> bool {
+        let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
+            env.call_static_method(
+                "com/kernelpulse/PulseForegroundService",
+                "stopServiceSafe",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(self.activity.as_obj())],
+            )?
+            .v()?;
+            Ok(())
+        });
+
+        match res {
+            Ok(()) => true,
+            Err(_) => {
+                let _ = env.exception_clear();
+                false
+            }
+        }
     }
 
     /// Checks via Android NotificationManager.getActiveNotifications() whether NOTIF_ID
@@ -214,7 +262,12 @@ impl AndroidBridge {
                 return Ok(None);
             }
             let active = env
-                .call_method(nm, "getActiveNotifications", "()[Landroid/service/notification/StatusBarNotification;", &[])?
+                .call_method(
+                    &nm,
+                    "getActiveNotifications",
+                    "()[Landroid/service/notification/StatusBarNotification;",
+                    &[],
+                )?
                 .l()?;
             if active.is_null() {
                 return Ok(Some(false));
@@ -514,7 +567,7 @@ impl AndroidBridge {
 
     pub fn cancel_notification(&self) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
-            // Pure Rust path: no Java foreground service
+            let _ = self.try_stop_foreground_service(&mut env);
             let res: jni::errors::Result<()> = env.with_local_frame(24, |env| {
                 let svc = env.new_string("notification")?;
                 let nm = env
@@ -547,10 +600,6 @@ impl AndroidBridge {
         None
     }
 
-    pub fn is_notification_active(&self) -> Option<bool> {
-        None
-    }
-
     pub fn post_notification(
         &self,
         _title: &str,
@@ -563,5 +612,6 @@ impl AndroidBridge {
         Ok(())
     }
 
+    pub fn is_notification_active(&self) -> Option<bool> { None }
     pub fn cancel_notification(&self) {}
 }

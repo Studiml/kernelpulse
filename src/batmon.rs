@@ -215,8 +215,6 @@ fn run_batmon_loop(
     let mut notif_fail_streak: u32 = 0;
     let mut stale_sensor_streak: u32 = 0;
     let mut last_good_poll = Instant::now();
-    let mut same_sample_streak: u32 = 0;
-    let mut last_sample_sig: (i32, i32, i32) = (i32::MIN, i32::MIN, i32::MIN);
     let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
@@ -233,22 +231,14 @@ fn run_batmon_loop(
 
         let raw = poll_sensors(&mut shell, &paths);
         let sensor_dead = raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0;
-        let sample_sig = (raw.level, raw.voltage_mv as i32, raw.signed_ma as i32);
-        if sample_sig == last_sample_sig && !raw.status.eq_ignore_ascii_case("Full") {
-            same_sample_streak = same_sample_streak.saturating_add(1);
-        } else {
-            same_sample_streak = 0;
-            last_sample_sig = sample_sig;
-        }
         if sensor_dead {
             stale_sensor_streak = stale_sensor_streak.saturating_add(1);
         } else {
             stale_sensor_streak = 0;
             last_good_poll = Instant::now();
         }
-        let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(30);
-        let sample_stuck = same_sample_streak >= 12;
-        if stale_sensor_streak >= 1 || poll_stalled || sample_stuck || (loop_tick % 16 == 0 && !shell.is_rooted) {
+        let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(45);
+        if stale_sensor_streak >= 1 || poll_stalled || (loop_tick % 18 == 0 && !shell.is_rooted) {
             shell.reinit();
             if shell.is_rooted {
                 let pid = std::process::id();
@@ -350,20 +340,21 @@ fn run_batmon_loop(
         let mut last_error: Option<String> = None;
         if let Some(ref br) = bridge {
             if cfg.enabled {
-                // Auto-detect if user swiped/dismissed the notification from the shade
-                let notif_missing = if notif_posted {
-                    matches!(br.is_notification_active(), Some(false))
-                } else {
-                    true
+                let active_state = br.is_notification_active();
+                let notif_missing = match active_state {
+                    Some(false) => true,
+                    None => !notif_posted,
+                    Some(true) => false,
                 };
                 if notif_missing {
                     notif_posted = false;
+                    last_pushed_level = -1;
                 }
 
                 // Always post on first enable / swiped away / config change / screen on / reset / 1% step / charging toggle
                 let level_changed = raw.level != last_pushed_level;
                 let charge_changed = last_pushed_charging != Some(is_charging);
-                let periodic_refresh = (loop_tick % 4) == 0;
+                let periodic_refresh = (loop_tick % 3) == 0;
                 let should_push =
                     notif_missing || !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
                 if should_push {
@@ -430,13 +421,9 @@ fn run_batmon_loop(
         let backoff_secs = if notif_fail_streak == 0 {
             0
         } else {
-            (2_u64.saturating_pow(notif_fail_streak.min(2))).min(8)
+            (2_u64.saturating_pow(notif_fail_streak.min(4))).min(30)
         };
-        let sleep_secs = if clock.screen_on && cfg.enabled {
-            base_sleep_secs.clamp(2, 10)
-        } else {
-            base_sleep_secs.max(backoff_secs).clamp(2, 30)
-        };
+        let sleep_secs = base_sleep_secs.max(backoff_secs).clamp(2, 30);
 
         let (lock_mtx, cvar) = &*shared;
         let guard = lock_mtx.lock().unwrap();
