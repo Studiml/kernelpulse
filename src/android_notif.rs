@@ -194,7 +194,6 @@ impl AndroidBridge {
             let charging_bool: jni::sys::jboolean = if charging { 1 } else { 0 };
 
             env.call_static_method(
-                "com/kernelpulse/PulseForegroundService",
                 "startOrUpdate",
                 "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V",
                 &[
@@ -223,7 +222,6 @@ impl AndroidBridge {
     fn try_stop_foreground_service(&self, env: &mut jni::JNIEnv<'_>) -> bool {
         let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
             env.call_static_method(
-                "com/kernelpulse/PulseForegroundService",
                 "stopServiceSafe",
                 "(Landroid/content/Context;)V",
                 &[JValue::Object(self.activity.as_obj())],
@@ -510,7 +508,7 @@ impl AndroidBridge {
 
     pub fn cancel_notification(&self) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = self.try_stop_foreground_service(&mut env);
+            // Pure Rust path: no Java foreground service
             let res: jni::errors::Result<()> = env.with_local_frame(24, |env| {
                 let svc = env.new_string("notification")?;
                 let nm = env
