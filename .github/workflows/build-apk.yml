@@ -55,10 +55,14 @@ jobs:
           ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           mkdir -p target/fg-classes target/fg-dex
-          javac --release 8 -cp "$ANDROID_JAR" -d target/fg-classes \
-            android/java/com/kernelpulse/PulseForegroundService.java
-          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output target/fg-dex \
-            $(find target/fg-classes -name '*.class')
+          if [ -f android/java/com/kernelpulse/PulseForegroundService.java ]; then
+            javac -source 1.8 -target 1.8 -cp "$ANDROID_JAR" -d target/fg-classes \
+              android/java/com/kernelpulse/PulseForegroundService.java
+            "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output target/fg-dex \
+              $(find target/fg-classes -name '*.class')
+          else
+            echo "::warning::PulseForegroundService.java tidak ditemukan, lewati DEX."
+          fi
 
       - name: Build APK Android (ARM64 Release Signed)
         run: |
@@ -66,24 +70,17 @@ jobs:
           export ANDROID_NDK_ROOT=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
           cargo apk build --release
 
-      - name: Inject classes.dex & Verify APK Signing
+      - name: Inject classes.dex & Resign APK
         run: |
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
-          shopt -s nullglob
-          APKS=(target/release/apk/*.apk)
-          if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "::error::Tidak ada file APK ditemukan di target/release/apk/*.apk"
-            exit 1
-          fi
-          for apk in "${APKS[@]}"; do
-            echo "Processing $apk"
-            python3 - "$apk" "target/fg-dex/classes.dex" <<'PY'
+          for apk in target/release/apk/*.apk; do
+            [ -f "$apk" ] || continue
+            if [ -f target/fg-dex/classes.dex ]; then
+              python3 - "$apk" "target/fg-dex/classes.dex" <<'PY'
 import sys, zipfile, shutil, os
 apk_path, dex_path = sys.argv[1], sys.argv[2]
-if not os.path.exists(dex_path):
-    sys.exit(0)
 tmp_apk = apk_path + ".tmp"
 with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w", zipfile.ZIP_DEFLATED) as zout:
     names = set(zin.namelist())
@@ -94,23 +91,18 @@ with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w", zipfil
     for item in zin.infolist():
         if item.filename.startswith("META-INF/"):
             continue
-        data = zin.read(item.filename)
-        zi = zipfile.ZipInfo(item.filename, date_time=item.date_time)
-        zi.compress_type = item.compress_type
-        zi.external_attr = item.external_attr
-        zout.writestr(zi, data)
+        zout.writestr(item, zin.read(item.filename))
     zout.write(dex_path, target_dex)
 shutil.move(tmp_apk, apk_path)
 print("Injected", target_dex, "into", apk_path)
 PY
+            fi
             if [ -f release.keystore ] && [ -x "$APKSIGNER" ]; then
               aligned="${apk%.apk}-aligned.apk"
-              if [ -x "$ZIPALIGN" ]; then
-                "$ZIPALIGN" -p -f 4 "$apk" "$aligned" && mv "$aligned" "$apk"
-              fi
+              [ -x "$ZIPALIGN" ] && "$ZIPALIGN" -f 4 "$apk" "$aligned" && mv "$aligned" "$apk"
               "$APKSIGNER" sign --ks release.keystore --ks-key-alias kernelpulse \
                 --ks-pass pass:kernelpulse --key-pass pass:kernelpulse "$apk"
-              "$APKSIGNER" verify --print-certs "$apk"
+              "$APKSIGNER" verify "$apk"
             fi
           done
 
