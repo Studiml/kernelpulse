@@ -172,12 +172,17 @@ fn run_batmon_loop(
 
     // Auto-grant POST_NOTIFICATIONS (Android 13+) & Doze whitelist when rooted
     if shell.is_rooted {
-        let _ = shell.exec(
+        let pid = std::process::id();
+        let _ = shell.exec(&format!(
             "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null; \
              dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
              cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
-             cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
-        );
+             cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null; \
+             am set-inactive com.kernelpulse.rust false 2>/dev/null; \
+             echo -700 > /proc/{pid}/oom_score_adj 2>/dev/null; \
+             renice -n -5 -p {pid} 2>/dev/null",
+            pid = pid
+        ));
     }
 
     // Load persisted config + session if present
@@ -208,6 +213,8 @@ fn run_batmon_loop(
     let mut last_pushed_level: i32 = -1;
     let mut last_pushed_charging: Option<bool> = None;
     let mut notif_fail_streak: u32 = 0;
+    let mut stale_sensor_streak: u32 = 0;
+    let mut last_good_poll = Instant::now();
     let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
@@ -224,16 +231,28 @@ fn run_batmon_loop(
 
         let raw = poll_sensors(&mut shell, &paths);
         let sensor_dead = raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0;
-        if sensor_dead || (loop_tick % 24 == 0 && !shell.is_rooted) {
+        if sensor_dead {
+            stale_sensor_streak = stale_sensor_streak.saturating_add(1);
+        } else {
+            stale_sensor_streak = 0;
+            last_good_poll = Instant::now();
+        }
+        let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(45);
+        if stale_sensor_streak >= 1 || poll_stalled || (loop_tick % 18 == 0 && !shell.is_rooted) {
             shell.reinit();
             if shell.is_rooted {
-                let _ = shell.exec(
+                let pid = std::process::id();
+                let _ = shell.exec(&format!(
                     "dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
                      cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
-                     cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
-                );
+                     cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null; \
+                     am set-inactive com.kernelpulse.rust false 2>/dev/null; \
+                     echo -700 > /proc/{pid}/oom_score_adj 2>/dev/null; \
+                     renice -n -5 -p {pid} 2>/dev/null",
+                    pid = pid
+                ));
             }
-            if sensor_dead {
+            if sensor_dead || poll_stalled {
                 notif_fail_streak = notif_fail_streak.saturating_add(1);
             }
         }
@@ -324,7 +343,7 @@ fn run_batmon_loop(
                 // Always post on first enable / config change / screen on / reset / 1% step / charging toggle
                 let level_changed = raw.level != last_pushed_level;
                 let charge_changed = last_pushed_charging != Some(is_charging);
-                let periodic_refresh = (loop_tick % 6) == 0;
+                let periodic_refresh = (loop_tick % 4) == 0;
                 let should_push =
                     !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
                 if should_push {
