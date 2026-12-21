@@ -219,11 +219,11 @@ impl AndroidBridge {
             if active.is_null() {
                 return Ok(Some(false));
             }
-            let arr: jni::sys::jobjectArray = active.into_raw() as jni::sys::jobjectArray;
-            let len = env.get_array_length(arr)?;
+            let arr: jni::objects::JObjectArray<'_> = active.into();
+            let len = env.get_array_length(&arr)?;
             let mut found = false;
             for i in 0..len {
-                let sbn = env.get_object_array_element(arr, i)?;
+                let sbn = env.get_object_array_element(&arr, i)?;
                 if sbn.is_null() {
                     continue;
                 }
