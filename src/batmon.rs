@@ -223,9 +223,19 @@ fn run_batmon_loop(
         };
 
         let raw = poll_sensors(&mut shell, &paths);
-        if raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0 {
-            // Possible hung/dead su session during heavy gaming/thermal: reinit shell once
+        let sensor_dead = raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0;
+        if sensor_dead || (loop_tick % 24 == 0 && !shell.is_rooted) {
             shell.reinit();
+            if shell.is_rooted {
+                let _ = shell.exec(
+                    "dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
+                     cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
+                     cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
+                );
+            }
+            if sensor_dead {
+                notif_fail_streak = notif_fail_streak.saturating_add(1);
+            }
         }
         let is_charging = raw.status.eq_ignore_ascii_case("Charging");
 
@@ -314,8 +324,9 @@ fn run_batmon_loop(
                 // Always post on first enable / config change / screen on / reset / 1% step / charging toggle
                 let level_changed = raw.level != last_pushed_level;
                 let charge_changed = last_pushed_charging != Some(is_charging);
+                let periodic_refresh = (loop_tick % 6) == 0;
                 let should_push =
-                    !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed;
+                    !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
                 if should_push {
                     let sub = if is_charging {
                         "Charging Monitor"
@@ -382,7 +393,7 @@ fn run_batmon_loop(
         } else {
             (2_u64.saturating_pow(notif_fail_streak.min(4))).min(30)
         };
-        let sleep_secs = base_sleep_secs.max(backoff_secs);
+        let sleep_secs = base_sleep_secs.max(backoff_secs).clamp(2, 30);
 
         let (lock_mtx, cvar) = &*shared;
         let guard = lock_mtx.lock().unwrap();
