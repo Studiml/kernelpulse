@@ -223,6 +223,10 @@ fn run_batmon_loop(
         };
 
         let raw = poll_sensors(&mut shell, &paths);
+        if raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0 {
+            // Possible hung/dead su session during heavy gaming/thermal: reinit shell once
+            shell.reinit();
+        }
         let is_charging = raw.status.eq_ignore_ascii_case("Charging");
 
         let clock = bridge

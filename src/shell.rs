@@ -38,6 +38,10 @@ impl RootShell {
         s
     }
 
+    pub fn reinit(&mut self) {
+        self.init();
+    }
+
     pub fn init(&mut self) {
         self.close();
         if self.spawn_shell("su") {
