@@ -66,6 +66,43 @@ jobs:
           export ANDROID_NDK_ROOT=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
           cargo apk build --release
 
+      - name: Inject classes.dex & Verify APK Signing
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          for apk in target/release/apk/*.apk; do
+            [ -f "$apk" ] || continue
+            echo "Processing $apk"
+            python3 - "$apk" "target/fg-dex/classes.dex" <<'PY'
+import sys, zipfile, shutil, os
+apk_path, dex_path = sys.argv[1], sys.argv[2]
+if not os.path.exists(dex_path):
+    sys.exit(0)
+tmp_apk = apk_path + ".tmp"
+with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w", zipfile.ZIP_DEFLATED) as zout:
+    names = set(zin.namelist())
+    idx = 2
+    while f"classes{idx}.dex" in names:
+        idx += 1
+    target_dex = f"classes{idx}.dex"
+    for item in zin.infolist():
+        if item.filename.startswith("META-INF/"):
+            continue
+        zout.writestr(item, zin.read(item.filename))
+    zout.write(dex_path, target_dex)
+shutil.move(tmp_apk, apk_path)
+print("Injected", target_dex, "into", apk_path)
+PY
+            if [ -f release.keystore ] && [ -x "$APKSIGNER" ]; then
+              aligned="${apk%.apk}-aligned.apk"
+              [ -x "$ZIPALIGN" ] && "$ZIPALIGN" -f 4 "$apk" "$aligned" && mv "$aligned" "$apk"
+              "$APKSIGNER" sign --ks release.keystore --ks-key-alias kernelpulse \
+                --ks-pass pass:kernelpulse --key-pass pass:kernelpulse "$apk"
+              "$APKSIGNER" verify "$apk"
+            fi
+          done
+
       - name: Publikasikan APK ke GitHub Pre-Release (Permanen)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
