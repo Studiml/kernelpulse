@@ -207,9 +207,12 @@ fn run_batmon_loop(
     let mut last_saved_level: i32 = -1;
     let mut last_pushed_level: i32 = -1;
     let mut last_pushed_charging: Option<bool> = None;
+    let mut notif_fail_streak: u32 = 0;
+    let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
     loop {
+        loop_tick = loop_tick.wrapping_add(1);
         let (cfg, do_reset, cfg_dirty) = {
             let mut lock = shared.0.lock().unwrap();
             let r = lock.reset_requested;
@@ -317,20 +320,27 @@ fn run_batmon_loop(
                     } else {
                         "Idle Monitor"
                     };
+                    let sub_live = format!("{} · #{}", sub, loop_tick);
+                    let big_live = format!("{}\nTick: #{} | Fail: {}", snap.notif_big, loop_tick, notif_fail_streak);
                     match br.post_notification(
                         &snap.notif_title,
                         &snap.notif_compact,
-                        &snap.notif_big,
-                        sub,
+                        &big_live,
+                        &sub_live,
                         is_charging,
                         cfg.accent_argb,
                     ) {
                         Ok(()) => {
                             notif_posted = true;
+                            notif_fail_streak = 0;
                             last_pushed_level = raw.level;
                             last_pushed_charging = Some(is_charging);
                         }
-                        Err(e) => last_error = Some(e),
+                        Err(e) => {
+                            notif_fail_streak = notif_fail_streak.saturating_add(1);
+                            notif_posted = false;
+                            last_error = Some(e);
+                        }
                     }
                 }
             } else if notif_posted {
@@ -354,7 +364,7 @@ fn run_batmon_loop(
         }
 
         // Sleep adaptively: screen ON uses configured interval (default 5s); screen OFF sleeps 30s to preserve Deep Sleep
-        let sleep_secs = if clock.screen_on {
+        let base_sleep_secs = if clock.screen_on {
             if cfg.enabled {
                 cfg.interval_secs.clamp(2, 30)
             } else {
@@ -363,6 +373,12 @@ fn run_batmon_loop(
         } else {
             30
         };
+        let backoff_secs = if notif_fail_streak == 0 {
+            0
+        } else {
+            (2_u64.saturating_pow(notif_fail_streak.min(4))).min(30)
+        };
+        let sleep_secs = base_sleep_secs.max(backoff_secs);
 
         let (lock_mtx, cvar) = &*shared;
         let guard = lock_mtx.lock().unwrap();
