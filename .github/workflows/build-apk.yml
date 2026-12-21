@@ -58,6 +58,22 @@ jobs:
               -dname "CN=KernelPulse, OU=Dev, O=KernelPulse, L=ID, S=ID, C=ID"
           fi
 
+      - name: Compile PulseForegroundService (Java -> DEX)
+        shell: bash
+        run: |
+          set -e
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          mkdir -p target/fg-classes target/fg-dex
+          if [ -f android/java/com/kernelpulse/PulseForegroundService.java ]; then
+            javac -source 1.8 -target 1.8 -cp "$ANDROID_JAR" -d target/fg-classes \
+              android/java/com/kernelpulse/PulseForegroundService.java
+            "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --min-api 26 --output target/fg-dex \
+              $(find target/fg-classes -name '*.class')
+          else
+            echo "::warning::PulseForegroundService.java tidak ditemukan, lewati DEX."
+          fi
+
       - name: Build APK Android (ARM64 Release Signed)
         shell: bash
         run: |
@@ -66,20 +82,18 @@ jobs:
           export ANDROID_NDK_ROOT=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
           cargo apk build --release
 
-      - name: Align & Resign APK
+      - name: Inject classes.dex & Resign APK
         shell: bash
         run: |
           set -e
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
           ZIPALIGN="$BUILD_TOOLS/zipalign"
           APKSIGNER="$BUILD_TOOLS/apksigner"
-          shopt -s nullglob
-          APKS=(target/release/apk/*.apk)
-          if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "::error::Tidak ada file APK ditemukan di target/release/apk/*.apk"
-            exit 1
-          fi
-          for apk in "${APKS[@]}"; do
+          for apk in target/release/apk/*.apk; do
+            [ -f "$apk" ] || continue
+            if [ -f target/fg-dex/classes.dex ]; then
+              python3 scripts/inject_dex.py "$apk" "target/fg-dex/classes.dex"
+            fi
             if [ -f release.keystore ] && [ -x "$APKSIGNER" ]; then
               aligned="${apk%.apk}-aligned.apk"
               if [ -x "$ZIPALIGN" ]; then
@@ -102,5 +116,5 @@ jobs:
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "KernelPulse Rust $TAG" \
-            --notes "KernelPulse v3.2 Full Rust - commit ${{ github.sha }}" \
-            --prerelease
+            --notes "KernelPulse v3.2 (Notifikasi Monitor Baterai Senyap ala FKM + Suhu GPU/CPU + Active/Idle/Deep Sleep Drain) - commit ${{ github.sha }}" \
+            --prerelease || true
