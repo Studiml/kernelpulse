@@ -20,12 +20,16 @@ pub struct ClockSample {
 pub struct AndroidBridge {
     vm: JavaVM,
     activity: GlobalRef,
+    app_context: GlobalRef,
+    fg_service_class: Option<GlobalRef>,
     channel_ready: AtomicBool,
 }
 
 #[cfg(target_os = "android")]
 impl AndroidBridge {
-    /// Safely captures `JavaVM` and a `GlobalRef` to the Android `NativeActivity`.
+    /// Safely captures `JavaVM`, `ApplicationContext`, and caches the app-classloader
+    /// `PulseForegroundService` `JClass` so native worker threads can invoke it without
+    /// hitting the Android JNI Boot ClassLoader `ClassNotFoundException` trap.
     pub unsafe fn from_raw(
         vm_ptr: *mut std::ffi::c_void,
         activity_ptr: *mut std::ffi::c_void,
@@ -34,17 +38,85 @@ impl AndroidBridge {
             return None;
         }
         let vm = JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM).ok()?;
-        let activity = {
-            let env = vm.attach_current_thread().ok()?;
+        let (activity, app_context, fg_service_class) = {
+            let mut env = vm.attach_current_thread().ok()?;
             // ManuallyDrop prevents DeleteLocalRef on android-activity's owned global ref
             let act_ref = std::mem::ManuallyDrop::new(JObject::from_raw(
                 activity_ptr as jni::sys::jobject,
             ));
-            env.new_global_ref(&*act_ref).ok()?
+            let activity = env.new_global_ref(&*act_ref).ok()?;
+
+            // Prefer ApplicationContext so background service calls stay valid even if
+            // NativeActivity is paused/recreated.
+            let app_ctx_res: jni::errors::Result<Option<GlobalRef>> =
+                env.with_local_frame(16, |env| {
+                    let ctx = env
+                        .call_method(
+                            activity.as_obj(),
+                            "getApplicationContext",
+                            "()Landroid/content/Context;",
+                            &[],
+                        )?
+                        .l()?;
+                    if ctx.is_null() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(env.new_global_ref(&ctx)?))
+                    }
+                });
+            let app_context = match app_ctx_res {
+                Ok(Some(g)) => g,
+                Ok(None) => activity.clone(),
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    activity.clone()
+                }
+            };
+
+            // Load com.kernelpulse.PulseForegroundService through the APK's PathClassLoader
+            // (FindClass from native std::thread only sees the system boot classloader).
+            let fg_res: jni::errors::Result<Option<GlobalRef>> =
+                env.with_local_frame(24, |env| {
+                    let cl = env
+                        .call_method(
+                            activity.as_obj(),
+                            "getClassLoader",
+                            "()Ljava/lang/ClassLoader;",
+                            &[],
+                        )?
+                        .l()?;
+                    if cl.is_null() {
+                        return Ok(None);
+                    }
+                    let cls_name = env.new_string("com.kernelpulse.PulseForegroundService")?;
+                    let cls_obj = env
+                        .call_method(
+                            &cl,
+                            "loadClass",
+                            "(Ljava/lang/String;)Ljava/lang/Class;",
+                            &[JValue::Object(cls_name.as_ref())],
+                        )?
+                        .l()?;
+                    if cls_obj.is_null() {
+                        return Ok(None);
+                    }
+                    Ok(Some(env.new_global_ref(&cls_obj)?))
+                });
+            let fg_service_class = match fg_res {
+                Ok(opt) => opt,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
+                }
+            };
+
+            (activity, app_context, fg_service_class)
         };
         Some(Self {
             vm,
             activity,
+            app_context,
+            fg_service_class,
             channel_ready: AtomicBool::new(false),
         })
     }
@@ -63,7 +135,7 @@ impl AndroidBridge {
             let svc = env.new_string("power")?;
             let pm = env
                 .call_method(
-                    self.activity.as_obj(),
+                    self.app_context.as_obj(),
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(svc.as_ref())],
@@ -176,6 +248,35 @@ impl AndroidBridge {
         Ok(())
     }
 
+    /// Returns the live status of `PulseForegroundService` for diagnostics in notification/heartbeat.
+    pub fn fgs_status(&self) -> &'static str {
+        let Some(ref fg_cls) = self.fg_service_class else {
+            return "NO_DEX_CLASS";
+        };
+        let mut env = match self.vm.attach_current_thread() {
+            Ok(e) => e,
+            Err(_) => return "JNI_ERR",
+        };
+        let res: jni::errors::Result<i32> = env.with_local_frame(16, |env| {
+            let cls_obj = env.new_local_ref(fg_cls.as_obj())?;
+            let cls: jni::objects::JClass<'_> = cls_obj.into();
+            env.call_static_method(&cls, "getStatusCode", "()I", &[])?.i()
+        });
+        match res {
+            Ok(1) => "FGS:ON",
+            Ok(2) => "FGS:STARTING",
+            Ok(0) => "FGS:IDLE",
+            Ok(-1) => "FGS:NO_MANIFEST",
+            Ok(-2) => "FGS:BLOCKED",
+            Ok(-3) => "FGS:PERM_ERR",
+            Ok(_) => "FGS:UNK",
+            Err(_) => {
+                let _ = env.exception_clear();
+                "FGS:CALL_ERR"
+            }
+        }
+    }
+
     fn try_post_via_foreground_service(
         &self,
         env: &mut jni::JNIEnv<'_>,
@@ -186,7 +287,12 @@ impl AndroidBridge {
         charging: bool,
         accent_argb: u32,
     ) -> bool {
+        let Some(ref fg_cls) = self.fg_service_class else {
+            return false;
+        };
         let res: jni::errors::Result<()> = env.with_local_frame(32, |env| {
+            let cls_obj = env.new_local_ref(fg_cls.as_obj())?;
+            let cls: jni::objects::JClass<'_> = cls_obj.into();
             let j_title = env.new_string(title)?;
             let j_compact = env.new_string(compact_text)?;
             let j_big = env.new_string(big_text)?;
@@ -194,11 +300,11 @@ impl AndroidBridge {
             let charging_bool: jni::sys::jboolean = if charging { 1 } else { 0 };
 
             env.call_static_method(
-                "com/kernelpulse/PulseForegroundService",
+                &cls,
                 "startOrUpdate",
                 "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI)V",
                 &[
-                    JValue::Object(self.activity.as_obj()),
+                    JValue::Object(self.app_context.as_obj()),
                     JValue::Object(j_title.as_ref()),
                     JValue::Object(j_compact.as_ref()),
                     JValue::Object(j_big.as_ref()),
@@ -221,12 +327,17 @@ impl AndroidBridge {
     }
 
     fn try_stop_foreground_service(&self, env: &mut jni::JNIEnv<'_>) -> bool {
+        let Some(ref fg_cls) = self.fg_service_class else {
+            return false;
+        };
         let res: jni::errors::Result<()> = env.with_local_frame(16, |env| {
+            let cls_obj = env.new_local_ref(fg_cls.as_obj())?;
+            let cls: jni::objects::JClass<'_> = cls_obj.into();
             env.call_static_method(
-                "com/kernelpulse/PulseForegroundService",
+                &cls,
                 "stopServiceSafe",
                 "(Landroid/content/Context;)V",
-                &[JValue::Object(self.activity.as_obj())],
+                &[JValue::Object(self.app_context.as_obj())],
             )?
             .v()?;
             Ok(())
@@ -252,7 +363,7 @@ impl AndroidBridge {
             let svc = env.new_string("notification")?;
             let nm = env
                 .call_method(
-                    self.activity.as_obj(),
+                    self.app_context.as_obj(),
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(svc.as_ref())],
@@ -329,7 +440,7 @@ impl AndroidBridge {
             let svc = env.new_string("notification")?;
             let nm = env
                 .call_method(
-                    self.activity.as_obj(),
+                    self.app_context.as_obj(),
                     "getSystemService",
                     "(Ljava/lang/String;)Ljava/lang/Object;",
                     &[JValue::Object(svc.as_ref())],
@@ -572,7 +683,7 @@ impl AndroidBridge {
                 let svc = env.new_string("notification")?;
                 let nm = env
                     .call_method(
-                        self.activity.as_obj(),
+                        self.app_context.as_obj(),
                         "getSystemService",
                         "(Ljava/lang/String;)Ljava/lang/Object;",
                         &[JValue::Object(svc.as_ref())],
@@ -612,6 +723,7 @@ impl AndroidBridge {
         Ok(())
     }
 
+    pub fn fgs_status(&self) -> &'static str { "NON_ANDROID" }
     pub fn is_notification_active(&self) -> Option<bool> { None }
     pub fn cancel_notification(&self) {}
 }

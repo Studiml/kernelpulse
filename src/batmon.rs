@@ -372,8 +372,12 @@ fn run_batmon_loop(
                     } else {
                         "Idle Monitor"
                     };
+                    let fgs_st = br.fgs_status();
                     let sub_live = format!("{} · #{}", sub, loop_tick);
-                    let big_live = format!("{}\nTick: #{} | Fail: {}", snap.notif_big, loop_tick, notif_fail_streak);
+                    let big_live = format!(
+                        "{}\nTick: #{} | {} | Fail: {}",
+                        snap.notif_big, loop_tick, fgs_st, notif_fail_streak
+                    );
                     match br.post_notification(
                         &snap.notif_title,
                         &snap.notif_compact,
@@ -406,11 +410,12 @@ fn run_batmon_loop(
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let fgs_hb = bridge.as_ref().map(|b| b.fgs_status()).unwrap_or("NO_BRIDGE");
         let _ = std::fs::write(
             BATMON_HEARTBEAT_FILE,
             format!(
-                "tick={} ts={} posted={} fail={}\n",
-                loop_tick, hb_ts, notif_posted, notif_fail_streak
+                "tick={} ts={} posted={} fail={} fgs={}\n",
+                loop_tick, hb_ts, notif_posted, notif_fail_streak, fgs_hb
             ),
         );
 
