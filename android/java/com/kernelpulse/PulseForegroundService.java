@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
@@ -24,7 +25,23 @@ public class PulseForegroundService extends Service {
     public static final String EXTRA_ACCENT = "accent";
     public static final String ACTION_STOP = "com.kernelpulse.STOP_FOREGROUND";
 
+    public static final int STATUS_IDLE = 0;
+    public static final int STATUS_ACTIVE = 1;
+    public static final int STATUS_STARTING = 2;
+    public static final int STATUS_NO_MANIFEST_SVC = -1;
+    public static final int STATUS_START_BLOCKED = -2;
+    public static final int STATUS_START_FG_ERR = -3;
+
     private static volatile PulseForegroundService sInstance;
+    private static volatile boolean sForegroundRunning = false;
+    private static volatile int sStatusCode = STATUS_IDLE;
+
+    public static int getStatusCode() {
+        if (sInstance != null && sForegroundRunning) {
+            return STATUS_ACTIVE;
+        }
+        return sStatusCode;
+    }
 
     public static void startOrUpdate(
             Context ctx,
@@ -36,17 +53,18 @@ public class PulseForegroundService extends Service {
             int accentArgb
     ) {
         if (ctx == null) return;
+        Context appCtx = ctx.getApplicationContext();
+        if (appCtx == null) appCtx = ctx;
 
-        // If the foreground service is already running, update the notification directly
-        // via NotificationManager.notify() instead of spamming startForegroundService()
-        // every tick (which hits Android 12-16 FGS rate limits / background restrictions).
+        // If the foreground service is already running in foreground, update directly
+        // via NotificationManager.notify() instead of spamming startForegroundService().
         PulseForegroundService inst = sInstance;
-        if (inst != null) {
+        if (inst != null && sForegroundRunning) {
             inst.updateInPlace(title, compact, big, sub, charging, accentArgb);
             return;
         }
 
-        Intent i = new Intent(ctx, PulseForegroundService.class);
+        Intent i = new Intent(appCtx, PulseForegroundService.class);
         i.putExtra(EXTRA_TITLE, title);
         i.putExtra(EXTRA_COMPACT, compact);
         i.putExtra(EXTRA_BIG, big);
@@ -54,18 +72,29 @@ public class PulseForegroundService extends Service {
         i.putExtra(EXTRA_CHARGING, charging);
         i.putExtra(EXTRA_ACCENT, accentArgb);
         try {
+            ComponentName cn;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(i);
+                cn = appCtx.startForegroundService(i);
             } else {
-                ctx.startService(i);
+                cn = appCtx.startService(i);
+            }
+            if (cn == null) {
+                // <service android:name="com.kernelpulse.PulseForegroundService" /> missing in AndroidManifest.xml
+                sStatusCode = STATUS_NO_MANIFEST_SVC;
+                postDirect(appCtx, title, compact, big, sub, charging, accentArgb);
+            } else {
+                sStatusCode = STATUS_STARTING;
             }
         } catch (Throwable ignored) {
             // Fallback for Android 12+ ForegroundServiceStartNotAllowedException in background
-            postDirect(ctx, title, compact, big, sub, charging, accentArgb);
+            sStatusCode = STATUS_START_BLOCKED;
+            postDirect(appCtx, title, compact, big, sub, charging, accentArgb);
         }
     }
 
     public static void stopServiceSafe(Context ctx) {
+        sForegroundRunning = false;
+        sStatusCode = STATUS_IDLE;
         PulseForegroundService inst = sInstance;
         if (inst != null) {
             try {
@@ -75,17 +104,19 @@ public class PulseForegroundService extends Service {
             }
         }
         if (ctx != null) {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
             try {
-                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
                 if (nm != null) {
                     nm.cancel(NOTIF_ID);
                 }
             } catch (Throwable ignored) {
             }
             try {
-                Intent i = new Intent(ctx, PulseForegroundService.class);
+                Intent i = new Intent(appCtx, PulseForegroundService.class);
                 i.setAction(ACTION_STOP);
-                ctx.stopService(i);
+                appCtx.stopService(i);
             } catch (Throwable ignored) {
             }
         }
@@ -131,6 +162,8 @@ public class PulseForegroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            sForegroundRunning = false;
+            sStatusCode = STATUS_IDLE;
             try {
                 stopForeground(true);
             } catch (Throwable ignored) {
@@ -157,14 +190,25 @@ public class PulseForegroundService extends Service {
             } else {
                 startForeground(NOTIF_ID, notif);
             }
+            sForegroundRunning = true;
+            sStatusCode = STATUS_ACTIVE;
         } catch (Throwable ignored) {
-            postDirect(this, title, compact, big, sub, charging, accent);
+            try {
+                startForeground(NOTIF_ID, notif);
+                sForegroundRunning = true;
+                sStatusCode = STATUS_ACTIVE;
+            } catch (Throwable ignored2) {
+                sForegroundRunning = false;
+                sStatusCode = STATUS_START_FG_ERR;
+                postDirect(this, title, compact, big, sub, charging, accent);
+            }
         }
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
+        sForegroundRunning = false;
         if (sInstance == this) {
             sInstance = null;
         }
