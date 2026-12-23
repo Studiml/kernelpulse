@@ -35,6 +35,17 @@ public class PulseForegroundService extends Service {
             boolean charging,
             int accentArgb
     ) {
+        if (ctx == null) return;
+
+        // If the foreground service is already running, update the notification directly
+        // via NotificationManager.notify() instead of spamming startForegroundService()
+        // every tick (which hits Android 12-16 FGS rate limits / background restrictions).
+        PulseForegroundService inst = sInstance;
+        if (inst != null) {
+            inst.updateInPlace(title, compact, big, sub, charging, accentArgb);
+            return;
+        }
+
         Intent i = new Intent(ctx, PulseForegroundService.class);
         i.putExtra(EXTRA_TITLE, title);
         i.putExtra(EXTRA_COMPACT, compact);
@@ -42,35 +53,88 @@ public class PulseForegroundService extends Service {
         i.putExtra(EXTRA_SUB, sub);
         i.putExtra(EXTRA_CHARGING, charging);
         i.putExtra(EXTRA_ACCENT, accentArgb);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.startForegroundService(i);
-        } else {
-            ctx.startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(i);
+            } else {
+                ctx.startService(i);
+            }
+        } catch (Throwable ignored) {
+            // Fallback for Android 12+ ForegroundServiceStartNotAllowedException in background
+            postDirect(ctx, title, compact, big, sub, charging, accentArgb);
         }
     }
 
     public static void stopServiceSafe(Context ctx) {
         PulseForegroundService inst = sInstance;
         if (inst != null) {
-            inst.stopForeground(true);
-            inst.stopSelf();
+            try {
+                inst.stopForeground(true);
+                inst.stopSelf();
+            } catch (Throwable ignored) {
+            }
         }
-        Intent i = new Intent(ctx, PulseForegroundService.class);
-        i.setAction(ACTION_STOP);
-        ctx.stopService(i);
+        if (ctx != null) {
+            try {
+                NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(NOTIF_ID);
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Intent i = new Intent(ctx, PulseForegroundService.class);
+                i.setAction(ACTION_STOP);
+                ctx.stopService(i);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void updateInPlace(
+            String title,
+            String compact,
+            String big,
+            String sub,
+            boolean charging,
+            int accentArgb
+    ) {
+        postDirect(this, title, compact, big, sub, charging, accentArgb);
+    }
+
+    private static void postDirect(
+            Context ctx,
+            String title,
+            String compact,
+            String big,
+            String sub,
+            boolean charging,
+            int accentArgb
+    ) {
+        if (ctx == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            Notification notif = buildNotification(ctx, title, compact, big, sub, charging, accentArgb);
+            nm.notify(NOTIF_ID, notif);
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
     public void onCreate() {
         super.onCreate();
         sInstance = this;
-        ensureChannel();
+        ensureChannel(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopForeground(true);
+            try {
+                stopForeground(true);
+            } catch (Throwable ignored) {
+            }
             stopSelfResult(startId);
             return START_NOT_STICKY;
         }
@@ -86,11 +150,15 @@ public class PulseForegroundService extends Service {
         int accent = intent != null && intent.hasExtra(EXTRA_ACCENT)
                 ? intent.getIntExtra(EXTRA_ACCENT, 0xFF22C55E) : 0xFF22C55E;
 
-        Notification notif = buildNotification(title, compact, big, sub, charging, accent);
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(NOTIF_ID, notif);
+        Notification notif = buildNotification(this, title, compact, big, sub, charging, accent);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+        } catch (Throwable ignored) {
+            postDirect(this, title, compact, big, sub, charging, accent);
         }
         return START_STICKY;
     }
@@ -108,9 +176,9 @@ public class PulseForegroundService extends Service {
         return null;
     }
 
-    private void ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+    private static void ensureChannel(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW);
@@ -123,7 +191,8 @@ public class PulseForegroundService extends Service {
         nm.createNotificationChannel(ch);
     }
 
-    private Notification buildNotification(
+    private static Notification buildNotification(
+            Context ctx,
             String title,
             String compact,
             String big,
@@ -131,10 +200,10 @@ public class PulseForegroundService extends Service {
             boolean charging,
             int accentArgb
     ) {
-        ensureChannel();
+        ensureChannel(ctx);
         Notification.Builder b = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                ? new Notification.Builder(this, CHANNEL_ID)
-                : new Notification.Builder(this);
+                ? new Notification.Builder(ctx, CHANNEL_ID)
+                : new Notification.Builder(ctx);
 
         int icon = charging
                 ? android.R.drawable.ic_lock_idle_charging
@@ -157,12 +226,12 @@ public class PulseForegroundService extends Service {
             b.setColor(accentArgb);
         }
 
-        Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
         if (launch != null) {
             int piFlags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
                     ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
                     : PendingIntent.FLAG_UPDATE_CURRENT;
-            PendingIntent pi = PendingIntent.getActivity(this, 0, launch, piFlags);
+            PendingIntent pi = PendingIntent.getActivity(ctx, 0, launch, piFlags);
             b.setContentIntent(pi);
         }
         return b.build();
