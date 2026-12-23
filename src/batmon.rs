@@ -6,6 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BATMON_STATE_FILE: &str = "/data/local/tmp/kernelpulse_batmon.json";
+const BATMON_HEARTBEAT_FILE: &str = "/data/local/tmp/kernelpulse_hb";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatMonConfig {
@@ -215,6 +216,8 @@ fn run_batmon_loop(
     let mut notif_fail_streak: u32 = 0;
     let mut stale_sensor_streak: u32 = 0;
     let mut last_good_poll = Instant::now();
+    let mut last_reinit = Instant::now();
+    let mut last_keepalive = Instant::now();
     let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
@@ -239,8 +242,11 @@ fn run_batmon_loop(
         }
         let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(45);
         if stale_sensor_streak >= 1 || poll_stalled || (loop_tick % 18 == 0 && !shell.is_rooted) {
-            shell.reinit();
-            if shell.is_rooted {
+            if last_reinit.elapsed() >= Duration::from_secs(30) {
+                shell.reinit();
+                last_reinit = Instant::now();
+            }
+            if shell.is_rooted && last_keepalive.elapsed() >= Duration::from_secs(90) {
                 let pid = std::process::id();
                 let _ = shell.exec(&format!(
                     "dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
@@ -251,6 +257,7 @@ fn run_batmon_loop(
                      renice -n -5 -p {pid} 2>/dev/null",
                     pid = pid
                 ));
+                last_keepalive = Instant::now();
             }
             if sensor_dead || poll_stalled {
                 notif_fail_streak = notif_fail_streak.saturating_add(1);
@@ -393,6 +400,19 @@ fn run_batmon_loop(
                 notif_posted = false;
             }
         }
+
+        // Write lightweight heartbeat directly via std::fs (never blocks RootShell)
+        let hb_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::fs::write(
+            BATMON_HEARTBEAT_FILE,
+            format!(
+                "tick={} ts={} posted={} fail={}\n",
+                loop_tick, hb_ts, notif_posted, notif_fail_streak
+            ),
+        );
 
         // Persist config/session when config changed, reset, or battery % changed
         if cfg_dirty || do_reset || unplugged_full || raw.level != last_saved_level {
@@ -914,6 +934,11 @@ fn poll_sensors(shell: &mut RootShell, paths: &SensorPaths) -> RawSample {
 }
 
 fn load_persisted(shell: &mut RootShell) -> Option<PersistedBatMon> {
+    if let Ok(raw) = std::fs::read_to_string(BATMON_STATE_FILE) {
+        if let Ok(parsed) = serde_json::from_str(raw.trim()) {
+            return Some(parsed);
+        }
+    }
     let raw = shell
         .exec(&format!("cat '{}' 2>/dev/null", BATMON_STATE_FILE))
         .stdout;
@@ -926,6 +951,12 @@ fn save_persisted(shell: &mut RootShell, config: &BatMonConfig, session: &BatMon
         session: session.clone(),
     };
     if let Ok(json) = serde_json::to_string(&data) {
+        let tmp_path = format!("{}.tmp", BATMON_STATE_FILE);
+        if std::fs::write(&tmp_path, &json).is_ok()
+            && std::fs::rename(&tmp_path, BATMON_STATE_FILE).is_ok()
+        {
+            return;
+        }
         let escaped = json.replace('\'', "'\\''");
         let _ = shell.exec(&format!(
             "printf '%s' '{}' > '{}' 2>/dev/null",
