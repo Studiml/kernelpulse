@@ -233,7 +233,9 @@ fn run_batmon_loop(
     // One-time minimal setup (NO renice -5, NO Doze whitelist spam, NO OOM override)
     if shell.is_rooted {
         let _ = shell.exec(
-            "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null;              cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null;              cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
+            "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null; \
+             cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
+             cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
         );
     }
 
@@ -771,12 +773,7 @@ fn build_snapshot(
     };
 
     let notif_big = format!(
-        "{}
-{}
-{}
-{}
-{}
-{}",
+        "{}\n{}\n{}\n{}\n{}\n{}",
         arus_label, suhu_line, sot_line, idle_line, ds_line, est_line
     );
 
@@ -1095,7 +1092,11 @@ fn poll_sensors(
     script.push_str("_l=0; _s=Unknown; _t=0; _v=0; _i=0; _gt=''; _ct=''; _bl='';");
     if need_su_bat {
         script.push_str(
-            " [ -r /sys/class/power_supply/battery/capacity ] && IFS= read -r _l < /sys/class/power_supply/battery/capacity;              [ -r /sys/class/power_supply/battery/status ] && IFS= read -r _s < /sys/class/power_supply/battery/status;              [ -r /sys/class/power_supply/battery/temp ] && IFS= read -r _t < /sys/class/power_supply/battery/temp;              [ -r /sys/class/power_supply/battery/voltage_now ] && IFS= read -r _v < /sys/class/power_supply/battery/voltage_now;              [ -r /sys/class/power_supply/battery/current_now ] && IFS= read -r _i < /sys/class/power_supply/battery/current_now;",
+            " [ -r /sys/class/power_supply/battery/capacity ] && IFS= read -r _l < /sys/class/power_supply/battery/capacity; \
+             [ -r /sys/class/power_supply/battery/status ] && IFS= read -r _s < /sys/class/power_supply/battery/status; \
+             [ -r /sys/class/power_supply/battery/temp ] && IFS= read -r _t < /sys/class/power_supply/battery/temp; \
+             [ -r /sys/class/power_supply/battery/voltage_now ] && IFS= read -r _v < /sys/class/power_supply/battery/voltage_now; \
+             [ -r /sys/class/power_supply/battery/current_now ] && IFS= read -r _i < /sys/class/power_supply/battery/current_now;",
         );
     }
     if need_su_gpu {
@@ -1113,7 +1114,7 @@ fn poll_sensors(
             script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _bl < '{}';", bp, bp));
         }
     }
-    script.push_str(" echo "$_l|$_s|$_t|$_v|$_i|$_gt|$_ct|$_bl"");
+    script.push_str(" echo \"$_l|$_s|$_t|$_v|$_i|$_gt|$_ct|$_bl\"");
 
     let out = shell.exec(&script).stdout;
     let line = out.lines().next().unwrap_or("").trim();
@@ -1164,7 +1165,7 @@ fn save_persisted(shell: &mut RootShell, config: &BatMonConfig, session: &BatMon
         {
             return;
         }
-        let escaped = json.replace(''', "'\''");
+        let escaped = json.replace('\'', "'\\''");
         let _ = shell.exec(&format!(
             "printf '%s' '{}' > '{}' 2>/dev/null",
             escaped, BATMON_STATE_FILE
