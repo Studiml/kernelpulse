@@ -25,7 +25,7 @@ impl Default for BatMonConfig {
             show_gpu_temp: true,
             show_cpu_temp: true,
             auto_reset_unplug: true,
-            interval_secs: 5,
+            interval_secs: 1,
             accent_argb: 0xFF00_D2FF,
         }
     }
@@ -218,10 +218,15 @@ fn run_batmon_loop(
     let mut last_good_poll = Instant::now();
     let mut last_reinit = Instant::now();
     let mut last_keepalive = Instant::now();
+    let mut last_active_check: Option<Instant> = None;
+    let mut last_fgs_check: Option<Instant> = None;
+    let mut last_hb_write: Option<Instant> = None;
+    let mut cached_fgs_status: &'static str = "FGS:INIT";
     let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
     loop {
+        let iter_start = Instant::now();
         loop_tick = loop_tick.wrapping_add(1);
         let (cfg, do_reset, cfg_dirty) = {
             let mut lock = shared.0.lock().unwrap();
@@ -347,11 +352,23 @@ fn run_batmon_loop(
         let mut last_error: Option<String> = None;
         if let Some(ref br) = bridge {
             if cfg.enabled {
-                let active_state = br.is_notification_active();
-                let notif_missing = match active_state {
-                    Some(false) => true,
-                    None => !notif_posted,
-                    Some(true) => false,
+                // Check NotificationManager.getActiveNotifications() periodically (every 8s)
+                // instead of every 1s to keep Binder IPC lightweight at 1 Hz.
+                let need_active_check = !notif_posted
+                    || cfg_dirty
+                    || do_reset
+                    || last_active_check
+                        .map(|t| t.elapsed() >= Duration::from_secs(8))
+                        .unwrap_or(true);
+                let notif_missing = if need_active_check {
+                    last_active_check = Some(Instant::now());
+                    match br.is_notification_active() {
+                        Some(false) => true,
+                        None => !notif_posted,
+                        Some(true) => false,
+                    }
+                } else {
+                    false
                 };
                 if notif_missing {
                     notif_posted = false;
@@ -372,11 +389,21 @@ fn run_batmon_loop(
                     } else {
                         "Idle Monitor"
                     };
-                    let fgs_st = br.fgs_status();
+                    let need_fgs_check = cached_fgs_status != "FGS:ON"
+                        || notif_missing
+                        || cfg_dirty
+                        || do_reset
+                        || last_fgs_check
+                            .map(|t| t.elapsed() >= Duration::from_secs(10))
+                            .unwrap_or(true);
+                    if need_fgs_check {
+                        cached_fgs_status = br.fgs_status();
+                        last_fgs_check = Some(Instant::now());
+                    }
                     let sub_live = format!("{} · #{}", sub, loop_tick);
                     let big_live = format!(
                         "{}\nTick: #{} | {} | Fail: {}",
-                        snap.notif_big, loop_tick, fgs_st, notif_fail_streak
+                        snap.notif_big, loop_tick, cached_fgs_status, notif_fail_streak
                     );
                     match br.post_notification(
                         &snap.notif_title,
@@ -402,22 +429,35 @@ fn run_batmon_loop(
             } else if notif_posted {
                 br.cancel_notification();
                 notif_posted = false;
+                cached_fgs_status = "FGS:IDLE";
+                last_active_check = None;
+                last_fgs_check = None;
             }
+        } else {
+            cached_fgs_status = "NO_BRIDGE";
         }
 
-        // Write lightweight heartbeat directly via std::fs (never blocks RootShell)
-        let hb_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let fgs_hb = bridge.as_ref().map(|b| b.fgs_status()).unwrap_or("NO_BRIDGE");
-        let _ = std::fs::write(
-            BATMON_HEARTBEAT_FILE,
-            format!(
-                "tick={} ts={} posted={} fail={} fgs={}\n",
-                loop_tick, hb_ts, notif_posted, notif_fail_streak, fgs_hb
-            ),
-        );
+        // Write lightweight heartbeat directly via std::fs every 5s (avoids flash wear at 1 Hz)
+        let need_hb_write = cfg_dirty
+            || do_reset
+            || last_error.is_some()
+            || last_hb_write
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(true);
+        if need_hb_write {
+            let hb_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = std::fs::write(
+                BATMON_HEARTBEAT_FILE,
+                format!(
+                    "tick={} ts={} posted={} fail={} fgs={}\n",
+                    loop_tick, hb_ts, notif_posted, notif_fail_streak, cached_fgs_status
+                ),
+            );
+            last_hb_write = Some(Instant::now());
+        }
 
         // Persist config/session when config changed, reset, or battery % changed
         if cfg_dirty || do_reset || unplugged_full || raw.level != last_saved_level {
@@ -433,12 +473,13 @@ fn run_batmon_loop(
             lock.snapshot = final_snap;
         }
 
-        // Sleep adaptively: screen ON uses configured interval (default 5s); screen OFF sleeps 30s to preserve Deep Sleep
+        // Sleep adaptively with fixed-rate cadence:
+        // screen ON honors 1..=30s interval (crisp 1 Hz real-time); screen OFF sleeps 30s to preserve Deep Sleep.
         let base_sleep_secs = if clock.screen_on {
             if cfg.enabled {
-                cfg.interval_secs.clamp(2, 30)
+                cfg.interval_secs.clamp(1, 30)
             } else {
-                5
+                3
             }
         } else {
             30
@@ -448,11 +489,17 @@ fn run_batmon_loop(
         } else {
             (2_u64.saturating_pow(notif_fail_streak.min(4))).min(30)
         };
-        let sleep_secs = base_sleep_secs.max(backoff_secs).clamp(2, 30);
-
-        let (lock_mtx, cvar) = &*shared;
-        let guard = lock_mtx.lock().unwrap();
-        let _ = cvar.wait_timeout(guard, Duration::from_secs(sleep_secs));
+        let sleep_secs = base_sleep_secs.max(backoff_secs).clamp(1, 30);
+        let target_dur = Duration::from_secs(sleep_secs);
+        if let Some(remaining) = target_dur.checked_sub(iter_start.elapsed()) {
+            if remaining >= Duration::from_millis(15) {
+                let (lock_mtx, cvar) = &*shared;
+                let guard = lock_mtx.lock().unwrap();
+                if !guard.config_dirty && !guard.reset_requested {
+                    let _ = cvar.wait_timeout(guard, remaining);
+                }
+            }
+        }
     }
 }
 

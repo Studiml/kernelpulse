@@ -2181,7 +2181,7 @@ impl KernelPulseApp {
                         .size(11.5)
                         .color(pal.text_dim),
                 );
-                for secs in [3_u64, 5, 10, 15] {
+                for secs in [1_u64, 2, 3, 5, 10] {
                     if pill_button(
                         ui,
                         &format!("{}d", secs),
@@ -3109,7 +3109,7 @@ impl eframe::App for KernelPulseApp {
         // 1. Drain any completed background worker results (non-blocking, <0.05ms)
         self.drain_worker_events();
 
-        // 2. Schedule non-blocking background telemetry refresh every 1.8s
+        // 2. Schedule non-blocking background telemetry refresh every 1.0s
         if self.auto_refresh
             && !self.loading
             && !self.refresh_in_flight
@@ -3117,7 +3117,7 @@ impl eframe::App for KernelPulseApp {
             && self.picker.is_none()
             && !self.file_picker.open
         {
-            if self.last_refresh_sent.elapsed() >= Duration::from_millis(1800) {
+            if self.last_refresh_sent.elapsed() >= Duration::from_millis(1000) {
                 self.refresh_in_flight = true;
                 self.last_refresh_sent = Instant::now();
                 let _ = self.cmd_tx.send(WorkerCmd::RefreshLive {
@@ -3125,7 +3125,7 @@ impl eframe::App for KernelPulseApp {
                     notify_toast: false,
                 });
             }
-            ctx.request_repaint_after(Duration::from_millis(1800));
+            ctx.request_repaint_after(Duration::from_millis(1000));
         }
 
         let pal = Palette::new(self.accent);
