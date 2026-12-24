@@ -1,12 +1,11 @@
 use crate::android_notif::{AndroidBridge, ClockSample};
 use crate::shell::RootShell;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BATMON_STATE_FILE: &str = "/data/local/tmp/kernelpulse_batmon.json";
-const BATMON_HEARTBEAT_FILE: &str = "/data/local/tmp/kernelpulse_hb";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BatMonConfig {
@@ -25,7 +24,7 @@ impl Default for BatMonConfig {
             show_gpu_temp: true,
             show_cpu_temp: true,
             auto_reset_unplug: true,
-            interval_secs: 1,
+            interval_secs: 3,
             accent_argb: 0xFF00_D2FF,
         }
     }
@@ -91,6 +90,28 @@ struct SharedInner {
     snapshot: BatMonSnapshot,
     reset_requested: bool,
     config_dirty: bool,
+    wake_requested: bool,
+    last_ui_read: Instant,
+}
+
+static GLOBAL_BATMON_WAKE: OnceLock<Arc<(Mutex<SharedInner>, Condvar)>> = OnceLock::new();
+
+pub fn wake_batmon_global() {
+    if let Some(shared) = GLOBAL_BATMON_WAKE.get() {
+        if let Ok(mut lock) = shared.0.lock() {
+            lock.wake_requested = true;
+        }
+        shared.1.notify_all();
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_com_kernelpulse_PulseForegroundService_nativeWakeBatMon(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+) {
+    wake_batmon_global();
 }
 
 #[derive(Clone)]
@@ -110,9 +131,13 @@ impl BatMonHandle {
                 },
                 reset_requested: false,
                 config_dirty: false,
+                wake_requested: false,
+                last_ui_read: Instant::now(),
             }),
             Condvar::new(),
         ));
+
+        let _ = GLOBAL_BATMON_WAKE.set(Arc::clone(&shared));
 
         let worker_shared = Arc::clone(&shared);
         thread::spawn(move || {
@@ -123,8 +148,17 @@ impl BatMonHandle {
     }
 
     pub fn snapshot_and_config(&self) -> (BatMonSnapshot, BatMonConfig) {
-        let lock = self.shared.0.lock().unwrap();
-        (lock.snapshot.clone(), lock.config.clone())
+        let should_wake;
+        let result = {
+            let mut lock = self.shared.0.lock().unwrap();
+            should_wake = lock.last_ui_read.elapsed() >= Duration::from_secs(10);
+            lock.last_ui_read = Instant::now();
+            (lock.snapshot.clone(), lock.config.clone())
+        };
+        if should_wake {
+            self.shared.1.notify_all();
+        }
+        result
     }
 
     pub fn update_config<F: FnOnce(&mut BatMonConfig)>(&self, f: F) {
@@ -132,6 +166,7 @@ impl BatMonHandle {
             let mut lock = self.shared.0.lock().unwrap();
             f(&mut lock.config);
             lock.config_dirty = true;
+            lock.last_ui_read = Instant::now();
         }
         self.shared.1.notify_all();
     }
@@ -140,6 +175,7 @@ impl BatMonHandle {
         {
             let mut lock = self.shared.0.lock().unwrap();
             lock.reset_requested = true;
+            lock.last_ui_read = Instant::now();
         }
         self.shared.1.notify_all();
     }
@@ -152,6 +188,9 @@ struct SensorPaths {
     cpu_sensor_name: String,
     backlight_path: Option<String>,
     capacity_mah: f32,
+    direct_battery_ok: bool,
+    direct_gpu_ok: bool,
+    direct_cpu_ok: bool,
 }
 
 struct RawSample {
@@ -165,25 +204,37 @@ struct RawSample {
     fallback_screen_on: Option<bool>,
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct LastNotifPayload {
+    title: String,
+    compact: String,
+    big: String,
+    sub: String,
+    charging: bool,
+    accent_argb: u32,
+}
+
+fn read_sysfs_direct(path: &str) -> Option<String> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
 fn run_batmon_loop(
     shared: Arc<(Mutex<SharedInner>, Condvar)>,
     bridge: Option<Arc<AndroidBridge>>,
 ) {
     let mut shell = RootShell::new();
 
-    // Auto-grant POST_NOTIFICATIONS (Android 13+) & Doze whitelist when rooted
+    // One-time minimal setup (NO renice -5, NO Doze whitelist spam, NO OOM override)
     if shell.is_rooted {
-        let pid = std::process::id();
-        let _ = shell.exec(&format!(
-            "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null; \
-             dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
-             cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
-             cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null; \
-             am set-inactive com.kernelpulse.rust false 2>/dev/null; \
-             echo -700 > /proc/{pid}/oom_score_adj 2>/dev/null; \
-             renice -n -5 -p {pid} 2>/dev/null",
-            pid = pid
-        ));
+        let _ = shell.exec(
+            "pm grant com.kernelpulse.rust android.permission.POST_NOTIFICATIONS 2>/dev/null;              cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null;              cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null",
+        );
     }
 
     // Load persisted config + session if present
@@ -197,7 +248,11 @@ fn run_batmon_loop(
 
     {
         let mut lock = shared.0.lock().unwrap();
-        if let Some(p) = loaded {
+        if let Some(mut p) = loaded {
+            // Migrate old 1s default to battery-friendly 3s (minimum 2s)
+            if p.config.interval_secs < 2 {
+                p.config.interval_secs = 3;
+            }
             lock.config = p.config;
         }
         lock.snapshot.capacity_mah = paths.capacity_mah;
@@ -209,35 +264,54 @@ fn run_batmon_loop(
     let mut prev_clock: Option<ClockSample> = None;
     let mut prev_level: Option<i32> = None;
     let mut prev_charging: Option<bool> = None;
+    let mut prev_screen_on: Option<bool> = None;
     let mut notif_posted = false;
+    let mut last_payload: Option<LastNotifPayload> = None;
     let mut last_saved_level: i32 = -1;
-    let mut last_pushed_level: i32 = -1;
-    let mut last_pushed_charging: Option<bool> = None;
     let mut notif_fail_streak: u32 = 0;
     let mut stale_sensor_streak: u32 = 0;
     let mut last_good_poll = Instant::now();
     let mut last_reinit = Instant::now();
-    let mut last_keepalive = Instant::now();
     let mut last_active_check: Option<Instant> = None;
-    let mut last_fgs_check: Option<Instant> = None;
-    let mut last_hb_write: Option<Instant> = None;
-    let mut cached_fgs_status: &'static str = "FGS:INIT";
-    let mut loop_tick: u64 = 0;
     let start_instant = Instant::now();
 
     loop {
         let iter_start = Instant::now();
-        loop_tick = loop_tick.wrapping_add(1);
-        let (cfg, do_reset, cfg_dirty) = {
+        let (cfg, do_reset, cfg_dirty, ui_active) = {
             let mut lock = shared.0.lock().unwrap();
             let r = lock.reset_requested;
             let d = lock.config_dirty;
             lock.reset_requested = false;
             lock.config_dirty = false;
-            (lock.config.clone(), r, d)
+            lock.wake_requested = false;
+            let ui_recent = lock.last_ui_read.elapsed() < Duration::from_secs(10);
+            (lock.config.clone(), r, d, ui_recent)
         };
 
-        let raw = poll_sensors(&mut shell, &paths);
+        // Zero-activity deep idle when notification is OFF and UI is in background
+        if !cfg.enabled && !ui_active && !do_reset && !cfg_dirty {
+            if notif_posted {
+                if let Some(ref br) = bridge {
+                    br.cancel_notification();
+                }
+                notif_posted = false;
+                last_payload = None;
+                last_active_check = None;
+            }
+            let (lock_mtx, cvar) = &*shared;
+            let guard = lock_mtx.lock().unwrap();
+            if !guard.config_dirty
+                && !guard.reset_requested
+                && !guard.wake_requested
+                && !guard.config.enabled
+                && guard.last_ui_read.elapsed() >= Duration::from_secs(10)
+            {
+                let _ = cvar.wait_timeout(guard, Duration::from_secs(300));
+            }
+            continue;
+        }
+
+        let raw = poll_sensors(&mut shell, &paths, &cfg, bridge.is_some());
         let sensor_dead = raw.level == 0 && raw.status == "Unknown" && raw.voltage_mv == 0.0;
         if sensor_dead {
             stale_sensor_streak = stale_sensor_streak.saturating_add(1);
@@ -245,24 +319,11 @@ fn run_batmon_loop(
             stale_sensor_streak = 0;
             last_good_poll = Instant::now();
         }
-        let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(45);
-        if stale_sensor_streak >= 1 || poll_stalled || (loop_tick % 18 == 0 && !shell.is_rooted) {
-            if last_reinit.elapsed() >= Duration::from_secs(30) {
+        let poll_stalled = last_good_poll.elapsed() > Duration::from_secs(60);
+        if stale_sensor_streak >= 2 || poll_stalled {
+            if last_reinit.elapsed() >= Duration::from_secs(45) {
                 shell.reinit();
                 last_reinit = Instant::now();
-            }
-            if shell.is_rooted && last_keepalive.elapsed() >= Duration::from_secs(90) {
-                let pid = std::process::id();
-                let _ = shell.exec(&format!(
-                    "dumpsys deviceidle whitelist +com.kernelpulse.rust 2>/dev/null; \
-                     cmd appops set com.kernelpulse.rust RUN_IN_BACKGROUND allow 2>/dev/null; \
-                     cmd appops set com.kernelpulse.rust RUN_ANY_IN_BACKGROUND allow 2>/dev/null; \
-                     am set-inactive com.kernelpulse.rust false 2>/dev/null; \
-                     echo -700 > /proc/{pid}/oom_score_adj 2>/dev/null; \
-                     renice -n -5 -p {pid} 2>/dev/null",
-                    pid = pid
-                ));
-                last_keepalive = Instant::now();
             }
             if sensor_dead || poll_stalled {
                 notif_fail_streak = notif_fail_streak.saturating_add(1);
@@ -328,7 +389,9 @@ fn run_batmon_loop(
                     session.discharge_ma_samples += 1;
                 }
                 let mah_step = ma * (delta_up as f32 / 3_600_000.0);
-                if clock.screen_on {
+                // Attribute elapsed interval to previous screen state when transitioning screen OFF->ON
+                let was_screen_on = prev_screen_on.unwrap_or(clock.screen_on);
+                if was_screen_on {
                     session.screen_on_ms = session.screen_on_ms.saturating_add(delta_real);
                     session.active_drop_pct += drop_pct;
                     session.active_mah_est += mah_step;
@@ -342,24 +405,28 @@ fn run_batmon_loop(
             }
         }
 
+        let screen_just_turned_off = prev_screen_on == Some(true) && !clock.screen_on;
+        let screen_just_turned_on = prev_screen_on == Some(false) && clock.screen_on;
+
         prev_clock = Some(clock);
         prev_level = Some(raw.level);
         prev_charging = Some(is_charging);
+        prev_screen_on = Some(clock.screen_on);
 
         let snap = build_snapshot(&raw, &paths, &session, &cfg, clock.screen_on, is_charging);
 
-        // Manage silent Android notification
+        // Manage silent Android notification with deduplication & zero screen-off spam
         let mut last_error: Option<String> = None;
         if let Some(ref br) = bridge {
             if cfg.enabled {
-                // Check NotificationManager.getActiveNotifications() periodically (every 8s)
-                // instead of every 1s to keep Binder IPC lightweight at 1 Hz.
+                // Only check NotificationManager.getActiveNotifications() every 60s while screen is ON
                 let need_active_check = !notif_posted
                     || cfg_dirty
                     || do_reset
-                    || last_active_check
-                        .map(|t| t.elapsed() >= Duration::from_secs(8))
-                        .unwrap_or(true);
+                    || (clock.screen_on
+                        && last_active_check
+                            .map(|t| t.elapsed() >= Duration::from_secs(60))
+                            .unwrap_or(true));
                 let notif_missing = if need_active_check {
                     last_active_check = Some(Instant::now());
                     match br.is_notification_active() {
@@ -372,16 +439,18 @@ fn run_batmon_loop(
                 };
                 if notif_missing {
                     notif_posted = false;
-                    last_pushed_level = -1;
+                    last_payload = None;
                 }
 
-                // Always post on first enable / swiped away / config change / screen on / reset / 1% step / charging toggle
-                let level_changed = raw.level != last_pushed_level;
-                let charge_changed = last_pushed_charging != Some(is_charging);
-                let periodic_refresh = (loop_tick % 3) == 0;
-                let should_push =
-                    notif_missing || !notif_posted || cfg_dirty || clock.screen_on || do_reset || level_changed || charge_changed || periodic_refresh;
-                if should_push {
+                // Never push notification updates while screen is OFF (except initial post or transition to Idle)
+                let allow_push = clock.screen_on
+                    || !notif_posted
+                    || notif_missing
+                    || cfg_dirty
+                    || do_reset
+                    || screen_just_turned_off;
+
+                if allow_push {
                     let sub = if is_charging {
                         "Charging Monitor"
                     } else if clock.screen_on {
@@ -389,77 +458,54 @@ fn run_batmon_loop(
                     } else {
                         "Idle Monitor"
                     };
-                    let need_fgs_check = cached_fgs_status != "FGS:ON"
-                        || notif_missing
+                    let next_payload = LastNotifPayload {
+                        title: snap.notif_title.clone(),
+                        compact: snap.notif_compact.clone(),
+                        big: snap.notif_big.clone(),
+                        sub: sub.to_string(),
+                        charging: is_charging,
+                        accent_argb: cfg.accent_argb,
+                    };
+
+                    let content_changed = last_payload.as_ref() != Some(&next_payload);
+                    if notif_missing
+                        || !notif_posted
                         || cfg_dirty
                         || do_reset
-                        || last_fgs_check
-                            .map(|t| t.elapsed() >= Duration::from_secs(10))
-                            .unwrap_or(true);
-                    if need_fgs_check {
-                        cached_fgs_status = br.fgs_status();
-                        last_fgs_check = Some(Instant::now());
-                    }
-                    let sub_live = format!("{} · #{}", sub, loop_tick);
-                    let big_live = format!(
-                        "{}\nTick: #{} | {} | Fail: {}",
-                        snap.notif_big, loop_tick, cached_fgs_status, notif_fail_streak
-                    );
-                    match br.post_notification(
-                        &snap.notif_title,
-                        &snap.notif_compact,
-                        &big_live,
-                        &sub_live,
-                        is_charging,
-                        cfg.accent_argb,
-                    ) {
-                        Ok(()) => {
-                            notif_posted = true;
-                            notif_fail_streak = 0;
-                            last_pushed_level = raw.level;
-                            last_pushed_charging = Some(is_charging);
-                        }
-                        Err(e) => {
-                            notif_fail_streak = notif_fail_streak.saturating_add(1);
-                            notif_posted = false;
-                            last_error = Some(e);
+                        || screen_just_turned_on
+                        || content_changed
+                    {
+                        match br.post_notification(
+                            &next_payload.title,
+                            &next_payload.compact,
+                            &next_payload.big,
+                            &next_payload.sub,
+                            next_payload.charging,
+                            next_payload.accent_argb,
+                        ) {
+                            Ok(()) => {
+                                notif_posted = true;
+                                notif_fail_streak = 0;
+                                last_payload = Some(next_payload);
+                            }
+                            Err(e) => {
+                                notif_fail_streak = notif_fail_streak.saturating_add(1);
+                                notif_posted = false;
+                                last_payload = None;
+                                last_error = Some(e);
+                            }
                         }
                     }
                 }
             } else if notif_posted {
                 br.cancel_notification();
                 notif_posted = false;
-                cached_fgs_status = "FGS:IDLE";
+                last_payload = None;
                 last_active_check = None;
-                last_fgs_check = None;
             }
-        } else {
-            cached_fgs_status = "NO_BRIDGE";
         }
 
-        // Write lightweight heartbeat directly via std::fs every 5s (avoids flash wear at 1 Hz)
-        let need_hb_write = cfg_dirty
-            || do_reset
-            || last_error.is_some()
-            || last_hb_write
-                .map(|t| t.elapsed() >= Duration::from_secs(5))
-                .unwrap_or(true);
-        if need_hb_write {
-            let hb_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = std::fs::write(
-                BATMON_HEARTBEAT_FILE,
-                format!(
-                    "tick={} ts={} posted={} fail={} fgs={}\n",
-                    loop_tick, hb_ts, notif_posted, notif_fail_streak, cached_fgs_status
-                ),
-            );
-            last_hb_write = Some(Instant::now());
-        }
-
-        // Persist config/session when config changed, reset, or battery % changed
+        // Persist config/session only when config changed, reset, or battery % changed
         if cfg_dirty || do_reset || unplugged_full || raw.level != last_saved_level {
             save_persisted(&mut shell, &cfg, &session);
             last_saved_level = raw.level;
@@ -473,29 +519,31 @@ fn run_batmon_loop(
             lock.snapshot = final_snap;
         }
 
-        // Sleep adaptively with fixed-rate cadence:
-        // screen ON honors 1..=30s interval (crisp 1 Hz real-time); screen OFF sleeps 30s to preserve Deep Sleep.
+        // Adaptive low-power sleep:
+        // - Screen ON + notif ON: honors 2..=30s interval (default 3s)
+        // - Screen ON + notif OFF (UI open): 5s
+        // - Screen OFF: 180s on CLOCK_MONOTONIC (freezes during Deep Sleep, wakes instantly on SCREEN_ON via JNI!)
         let base_sleep_secs = if clock.screen_on {
             if cfg.enabled {
-                cfg.interval_secs.clamp(1, 30)
+                cfg.interval_secs.clamp(2, 30)
             } else {
-                3
+                5
             }
         } else {
-            30
+            180
         };
         let backoff_secs = if notif_fail_streak == 0 {
             0
         } else {
-            (2_u64.saturating_pow(notif_fail_streak.min(4))).min(30)
+            (2_u64.saturating_pow(notif_fail_streak.min(4))).min(60)
         };
-        let sleep_secs = base_sleep_secs.max(backoff_secs).clamp(1, 30);
+        let sleep_secs = base_sleep_secs.max(backoff_secs);
         let target_dur = Duration::from_secs(sleep_secs);
         if let Some(remaining) = target_dur.checked_sub(iter_start.elapsed()) {
-            if remaining >= Duration::from_millis(15) {
+            if remaining >= Duration::from_millis(50) {
                 let (lock_mtx, cvar) = &*shared;
                 let guard = lock_mtx.lock().unwrap();
-                if !guard.config_dirty && !guard.reset_requested {
+                if !guard.config_dirty && !guard.reset_requested && !guard.wake_requested {
                     let _ = cvar.wait_timeout(guard, remaining);
                 }
             }
@@ -578,7 +626,6 @@ fn build_snapshot(
     } else {
         let rate_pct_h = if let Some(a) = active_drain_pct_h {
             if let Some(i) = idle_drain_pct_h {
-                // Weighted by actual screen on/off ratio in this session
                 let total_ms = (session.screen_on_ms + session.screen_off_ms).max(1) as f32;
                 let on_w = session.screen_on_ms as f32 / total_ms;
                 let off_w = session.screen_off_ms as f32 / total_ms;
@@ -661,7 +708,7 @@ fn build_snapshot(
         )
     };
 
-    // Format Expanded BigTextStyle (FKM-style complete telemetry!)
+    // Format Expanded BigTextStyle (FKM-style telemetry)
     let arus_label = if is_charging {
         format!(
             "Arus Masuk: +{} mA (+{:.2} W) · {:.0} mV (Rata2 +{:.0} mA)",
@@ -724,7 +771,12 @@ fn build_snapshot(
     };
 
     let notif_big = format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}
+{}
+{}
+{}
+{}
+{}",
         arus_label, suhu_line, sot_line, idle_line, ds_line, est_line
     );
 
@@ -898,6 +950,7 @@ done
                         || lower.contains("tsens_tz_sensor")
                         || lower.contains("soc")
                         || lower.contains("cpu"))
+                    && !lower.contains("gpu")
                 {
                     cpu_temp_path = Some(path.to_string());
                     cpu_sensor_name = name.to_string();
@@ -912,6 +965,21 @@ done
         }
     }
 
+    // Probe which sysfs nodes can be read directly via std::fs (zero-su fast path)
+    let direct_battery_ok = read_sysfs_direct("/sys/class/power_supply/battery/capacity").is_some()
+        && read_sysfs_direct("/sys/class/power_supply/battery/status").is_some()
+        && read_sysfs_direct("/sys/class/power_supply/battery/temp").is_some()
+        && read_sysfs_direct("/sys/class/power_supply/battery/voltage_now").is_some()
+        && read_sysfs_direct("/sys/class/power_supply/battery/current_now").is_some();
+    let direct_gpu_ok = gpu_temp_path
+        .as_deref()
+        .and_then(read_sysfs_direct)
+        .is_some();
+    let direct_cpu_ok = cpu_temp_path
+        .as_deref()
+        .and_then(read_sysfs_direct)
+        .is_some();
+
     SensorPaths {
         gpu_temp_path,
         gpu_sensor_name,
@@ -919,42 +987,22 @@ done
         cpu_sensor_name,
         backlight_path,
         capacity_mah,
+        direct_battery_ok,
+        direct_gpu_ok,
+        direct_cpu_ok,
     }
 }
 
-fn poll_sensors(shell: &mut RootShell, paths: &SensorPaths) -> RawSample {
-    let mut script = String::with_capacity(512);
-    script.push_str(
-        "_l=0; _s=Unknown; _t=0; _v=0; _i=0; _gt=''; _ct=''; _bl=''; \
-         [ -r /sys/class/power_supply/battery/capacity ] && IFS= read -r _l < /sys/class/power_supply/battery/capacity; \
-         [ -r /sys/class/power_supply/battery/status ] && IFS= read -r _s < /sys/class/power_supply/battery/status; \
-         [ -r /sys/class/power_supply/battery/temp ] && IFS= read -r _t < /sys/class/power_supply/battery/temp; \
-         [ -r /sys/class/power_supply/battery/voltage_now ] && IFS= read -r _v < /sys/class/power_supply/battery/voltage_now; \
-         [ -r /sys/class/power_supply/battery/current_now ] && IFS= read -r _i < /sys/class/power_supply/battery/current_now;",
-    );
-    if let Some(ref gp) = paths.gpu_temp_path {
-        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _gt < '{}';", gp, gp));
-    }
-    if let Some(ref cp) = paths.cpu_temp_path {
-        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _ct < '{}';", cp, cp));
-    }
-    if let Some(ref bp) = paths.backlight_path {
-        script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _bl < '{}';", bp, bp));
-    }
-    script.push_str(" echo \"$_l|$_s|$_t|$_v|$_i|$_gt|$_ct|$_bl\"");
-
-    let out = shell.exec(&script).stdout;
-    let line = out.lines().next().unwrap_or("").trim();
-    let mut sp = line.split('|');
-    let level = sp.next().unwrap_or("0").trim().parse::<i32>().unwrap_or(0);
-    let status = sp.next().unwrap_or("Unknown").trim().to_string();
-    let raw_t = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
-    let raw_v = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
-    let raw_i = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
-    let raw_gt = sp.next().unwrap_or("").trim().parse::<f32>().ok();
-    let raw_ct = sp.next().unwrap_or("").trim().parse::<f32>().ok();
-    let raw_bl = sp.next().unwrap_or("").trim().parse::<i32>().ok();
-
+fn finalize_raw_sample(
+    level: i32,
+    status: String,
+    raw_t: f32,
+    raw_v: f32,
+    raw_i: f32,
+    raw_gt: Option<f32>,
+    raw_ct: Option<f32>,
+    raw_bl: Option<i32>,
+) -> RawSample {
     let temp_c = if raw_t > 100.0 { raw_t / 10.0 } else { raw_t };
     let voltage_mv = if raw_v > 10_000.0 { raw_v / 1000.0 } else { raw_v };
     let abs_ma = if raw_i.abs() > 20_000.0 {
@@ -985,6 +1033,113 @@ fn poll_sensors(shell: &mut RootShell, paths: &SensorPaths) -> RawSample {
     }
 }
 
+fn poll_sensors(
+    shell: &mut RootShell,
+    paths: &SensorPaths,
+    cfg: &BatMonConfig,
+    has_bridge: bool,
+) -> RawSample {
+    let want_gpu = cfg.show_gpu_temp && paths.gpu_temp_path.is_some();
+    let want_cpu = cfg.show_cpu_temp && paths.cpu_temp_path.is_some();
+    let want_bl = !has_bridge && paths.backlight_path.is_some();
+
+    // Fast path: pure native std::fs reads (0 su wakeups, microseconds of CPU time)
+    let mut direct_bat: Option<(i32, String, f32, f32, f32)> = None;
+    if paths.direct_battery_ok {
+        if let (Some(l), Some(s), Some(t), Some(v), Some(i)) = (
+            read_sysfs_direct("/sys/class/power_supply/battery/capacity")
+                .and_then(|x| x.parse::<i32>().ok()),
+            read_sysfs_direct("/sys/class/power_supply/battery/status"),
+            read_sysfs_direct("/sys/class/power_supply/battery/temp")
+                .and_then(|x| x.parse::<f32>().ok()),
+            read_sysfs_direct("/sys/class/power_supply/battery/voltage_now")
+                .and_then(|x| x.parse::<f32>().ok()),
+            read_sysfs_direct("/sys/class/power_supply/battery/current_now")
+                .and_then(|x| x.parse::<f32>().ok()),
+        ) {
+            direct_bat = Some((l, s, t, v, i));
+        }
+    }
+
+    let direct_gt = if want_gpu && paths.direct_gpu_ok {
+        paths
+            .gpu_temp_path
+            .as_deref()
+            .and_then(read_sysfs_direct)
+            .and_then(|x| x.parse::<f32>().ok())
+    } else {
+        None
+    };
+
+    let direct_ct = if want_cpu && paths.direct_cpu_ok {
+        paths
+            .cpu_temp_path
+            .as_deref()
+            .and_then(read_sysfs_direct)
+            .and_then(|x| x.parse::<f32>().ok())
+    } else {
+        None
+    };
+
+    let need_su_bat = direct_bat.is_none();
+    let need_su_gpu = want_gpu && direct_gt.is_none();
+    let need_su_cpu = want_cpu && direct_ct.is_none();
+
+    if !need_su_bat && !need_su_gpu && !need_su_cpu && !want_bl {
+        let (l, s, t, v, i) = direct_bat.unwrap();
+        return finalize_raw_sample(l, s, t, v, i, direct_gt, direct_ct, None);
+    }
+
+    // Fallback: batch only the SELinux-restricted nodes into one lightweight shell read
+    let mut script = String::with_capacity(512);
+    script.push_str("_l=0; _s=Unknown; _t=0; _v=0; _i=0; _gt=''; _ct=''; _bl='';");
+    if need_su_bat {
+        script.push_str(
+            " [ -r /sys/class/power_supply/battery/capacity ] && IFS= read -r _l < /sys/class/power_supply/battery/capacity;              [ -r /sys/class/power_supply/battery/status ] && IFS= read -r _s < /sys/class/power_supply/battery/status;              [ -r /sys/class/power_supply/battery/temp ] && IFS= read -r _t < /sys/class/power_supply/battery/temp;              [ -r /sys/class/power_supply/battery/voltage_now ] && IFS= read -r _v < /sys/class/power_supply/battery/voltage_now;              [ -r /sys/class/power_supply/battery/current_now ] && IFS= read -r _i < /sys/class/power_supply/battery/current_now;",
+        );
+    }
+    if need_su_gpu {
+        if let Some(ref gp) = paths.gpu_temp_path {
+            script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _gt < '{}';", gp, gp));
+        }
+    }
+    if need_su_cpu {
+        if let Some(ref cp) = paths.cpu_temp_path {
+            script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _ct < '{}';", cp, cp));
+        }
+    }
+    if want_bl {
+        if let Some(ref bp) = paths.backlight_path {
+            script.push_str(&format!(" [ -r '{}' ] && IFS= read -r _bl < '{}';", bp, bp));
+        }
+    }
+    script.push_str(" echo "$_l|$_s|$_t|$_v|$_i|$_gt|$_ct|$_bl"");
+
+    let out = shell.exec(&script).stdout;
+    let line = out.lines().next().unwrap_or("").trim();
+    let mut sp = line.split('|');
+    let su_l = sp.next().unwrap_or("0").trim().parse::<i32>().unwrap_or(0);
+    let su_s = sp.next().unwrap_or("Unknown").trim().to_string();
+    let su_t = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let su_v = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let su_i = sp.next().unwrap_or("0").trim().parse::<f32>().unwrap_or(0.0);
+    let su_gt = sp.next().unwrap_or("").trim().parse::<f32>().ok();
+    let su_ct = sp.next().unwrap_or("").trim().parse::<f32>().ok();
+    let su_bl = sp.next().unwrap_or("").trim().parse::<i32>().ok();
+
+    let (level, status, raw_t, raw_v, raw_i) = direct_bat.unwrap_or((su_l, su_s, su_t, su_v, su_i));
+    finalize_raw_sample(
+        level,
+        status,
+        raw_t,
+        raw_v,
+        raw_i,
+        direct_gt.or(su_gt),
+        direct_ct.or(su_ct),
+        su_bl,
+    )
+}
+
 fn load_persisted(shell: &mut RootShell) -> Option<PersistedBatMon> {
     if let Ok(raw) = std::fs::read_to_string(BATMON_STATE_FILE) {
         if let Ok(parsed) = serde_json::from_str(raw.trim()) {
@@ -1009,7 +1164,7 @@ fn save_persisted(shell: &mut RootShell, config: &BatMonConfig, session: &BatMon
         {
             return;
         }
-        let escaped = json.replace('\'', "'\\''");
+        let escaped = json.replace(''', "'\''");
         let _ = shell.exec(&format!(
             "printf '%s' '{}' > '{}' 2>/dev/null",
             escaped, BATMON_STATE_FILE

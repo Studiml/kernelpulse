@@ -21,6 +21,7 @@ pub struct AndroidBridge {
     vm: JavaVM,
     activity: GlobalRef,
     app_context: GlobalRef,
+    power_manager: Option<GlobalRef>,
     fg_service_class: Option<GlobalRef>,
     channel_ready: AtomicBool,
 }
@@ -38,7 +39,7 @@ impl AndroidBridge {
             return None;
         }
         let vm = JavaVM::from_raw(vm_ptr as *mut jni::sys::JavaVM).ok()?;
-        let (activity, app_context, fg_service_class) = {
+        let (activity, app_context, power_manager, fg_service_class) = {
             let mut env = vm.attach_current_thread().ok()?;
             // ManuallyDrop prevents DeleteLocalRef on android-activity's owned global ref
             let act_ref = std::mem::ManuallyDrop::new(JObject::from_raw(
@@ -70,6 +71,32 @@ impl AndroidBridge {
                 Err(_) => {
                     let _ = env.exception_clear();
                     activity.clone()
+                }
+            };
+
+            // Cache PowerManager once to avoid getSystemService() overhead on every poll
+            let pm_res: jni::errors::Result<Option<GlobalRef>> =
+                env.with_local_frame(16, |env| {
+                    let svc = env.new_string("power")?;
+                    let pm = env
+                        .call_method(
+                            app_context.as_obj(),
+                            "getSystemService",
+                            "(Ljava/lang/String;)Ljava/lang/Object;",
+                            &[JValue::Object(svc.as_ref())],
+                        )?
+                        .l()?;
+                    if pm.is_null() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(env.new_global_ref(&pm)?))
+                    }
+                });
+            let power_manager = match pm_res {
+                Ok(opt) => opt,
+                Err(_) => {
+                    let _ = env.exception_clear();
+                    None
                 }
             };
 
@@ -110,12 +137,13 @@ impl AndroidBridge {
                 }
             };
 
-            (activity, app_context, fg_service_class)
+            (activity, app_context, power_manager, fg_service_class)
         };
         Some(Self {
             vm,
             activity,
             app_context,
+            power_manager,
             fg_service_class,
             channel_ready: AtomicBool::new(false),
         })
@@ -124,7 +152,7 @@ impl AndroidBridge {
     /// Reads exact Android `PowerManager.isInteractive()` + `SystemClock.elapsedRealtime()` / `uptimeMillis()`.
     pub fn sample_clock_and_screen(&self) -> Option<ClockSample> {
         let mut env = self.vm.attach_current_thread().ok()?;
-        let res: jni::errors::Result<ClockSample> = env.with_local_frame(32, |env| {
+        let res: jni::errors::Result<ClockSample> = env.with_local_frame(16, |env| {
             let rt = env
                 .call_static_method("android/os/SystemClock", "elapsedRealtime", "()J", &[])?
                 .j()?;
@@ -132,18 +160,8 @@ impl AndroidBridge {
                 .call_static_method("android/os/SystemClock", "uptimeMillis", "()J", &[])?
                 .j()?;
 
-            let svc = env.new_string("power")?;
-            let pm = env
-                .call_method(
-                    self.app_context.as_obj(),
-                    "getSystemService",
-                    "(Ljava/lang/String;)Ljava/lang/Object;",
-                    &[JValue::Object(svc.as_ref())],
-                )?
-                .l()?;
-
-            let screen_on = if !pm.is_null() {
-                env.call_method(&pm, "isInteractive", "()Z", &[])?.z()?
+            let screen_on = if let Some(ref pm) = self.power_manager {
+                env.call_method(pm.as_obj(), "isInteractive", "()Z", &[])?.z()?
             } else {
                 true
             };
@@ -249,6 +267,7 @@ impl AndroidBridge {
     }
 
     /// Returns the live status of `PulseForegroundService` for diagnostics in notification/heartbeat.
+    #[allow(dead_code)]
     pub fn fgs_status(&self) -> &'static str {
         let Some(ref fg_cls) = self.fg_service_class else {
             return "NO_DEX_CLASS";
@@ -723,6 +742,7 @@ impl AndroidBridge {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn fgs_status(&self) -> &'static str { "NON_ANDROID" }
     pub fn is_notification_active(&self) -> Option<bool> { None }
     pub fn cancel_notification(&self) {}

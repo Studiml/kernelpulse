@@ -2181,7 +2181,7 @@ impl KernelPulseApp {
                         .size(11.5)
                         .color(pal.text_dim),
                 );
-                for secs in [1_u64, 2, 3, 5, 10] {
+                for secs in [2_u64, 3, 5, 10, 15] {
                     if pill_button(
                         ui,
                         &format!("{}d", secs),
@@ -3109,23 +3109,32 @@ impl eframe::App for KernelPulseApp {
         // 1. Drain any completed background worker results (non-blocking, <0.05ms)
         self.drain_worker_events();
 
-        // 2. Schedule non-blocking background telemetry refresh every 1.0s
-        if self.auto_refresh
+        // 2. Schedule non-blocking background telemetry refresh adaptively (low-overhead)
+        let app_focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let tab_refresh_interval = match self.tab {
+            Tab::Dashboard | Tab::Cpu | Tab::GpuBat => Some(Duration::from_millis(3000)),
+            Tab::Memory => Some(Duration::from_millis(5000)),
+            Tab::Tools => None,
+        };
+        if app_focused
+            && self.auto_refresh
             && !self.loading
             && !self.refresh_in_flight
             && self.busy_label.is_none()
             && self.picker.is_none()
             && !self.file_picker.open
         {
-            if self.last_refresh_sent.elapsed() >= Duration::from_millis(1000) {
-                self.refresh_in_flight = true;
-                self.last_refresh_sent = Instant::now();
-                let _ = self.cmd_tx.send(WorkerCmd::RefreshLive {
-                    include_tunables: false,
-                    notify_toast: false,
-                });
+            if let Some(interval) = tab_refresh_interval {
+                if self.last_refresh_sent.elapsed() >= interval {
+                    self.refresh_in_flight = true;
+                    self.last_refresh_sent = Instant::now();
+                    let _ = self.cmd_tx.send(WorkerCmd::RefreshLive {
+                        include_tunables: false,
+                        notify_toast: false,
+                    });
+                }
+                ctx.request_repaint_after(interval);
             }
-            ctx.request_repaint_after(Duration::from_millis(1000));
         }
 
         let pal = Palette::new(self.accent);
