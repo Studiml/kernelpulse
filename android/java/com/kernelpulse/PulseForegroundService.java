@@ -5,12 +5,17 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+
+import java.lang.reflect.Method;
 
 public class PulseForegroundService extends Service {
     public static final String CHANNEL_ID = "kernelpulse_batmon_silent_v1";
@@ -35,17 +40,48 @@ public class PulseForegroundService extends Service {
     private static volatile PulseForegroundService sInstance;
     private static volatile boolean sForegroundRunning = false;
     private static volatile int sStatusCode = STATUS_IDLE;
+    private static volatile boolean sScreenOn = true;
 
-    // Cached system handles for low-overhead 1 Hz real-time updates
+    // Cached system handles for low-overhead notification updates
     private static volatile NotificationManager sNotifManager;
     private static volatile PendingIntent sContentIntent;
     private static volatile boolean sChannelCreated = false;
+
+    // Deduplication cache to avoid redundant SystemUI/Binder redraws
+    private static volatile String sLastTitle;
+    private static volatile String sLastCompact;
+    private static volatile String sLastBig;
+    private static volatile String sLastSub;
+    private static volatile boolean sLastCharging;
+    private static volatile int sLastAccent;
+
+    private BroadcastReceiver mStateReceiver;
+
+    private static native void nativeWakeBatMon();
+
+    private static void safeWakeNative() {
+        try {
+            nativeWakeBatMon();
+        } catch (Throwable ignored) {
+        }
+    }
 
     public static int getStatusCode() {
         if (sInstance != null && sForegroundRunning) {
             return STATUS_ACTIVE;
         }
         return sStatusCode;
+    }
+
+    public static boolean isScreenOn() {
+        return sScreenOn;
+    }
+
+    private static void clearDedupeCache() {
+        sLastTitle = null;
+        sLastCompact = null;
+        sLastBig = null;
+        sLastSub = null;
     }
 
     private static NotificationManager getNotifManager(Context ctx) {
@@ -94,8 +130,6 @@ public class PulseForegroundService extends Service {
         Context appCtx = ctx.getApplicationContext();
         if (appCtx == null) appCtx = ctx;
 
-        // If the foreground service is already running in foreground, update directly
-        // via NotificationManager.notify() instead of spamming startForegroundService().
         PulseForegroundService inst = sInstance;
         if (inst != null && sForegroundRunning) {
             inst.updateInPlace(title, compact, big, sub, charging, accentArgb);
@@ -117,14 +151,12 @@ public class PulseForegroundService extends Service {
                 cn = appCtx.startService(i);
             }
             if (cn == null) {
-                // <service android:name="com.kernelpulse.PulseForegroundService" /> missing in AndroidManifest.xml
                 sStatusCode = STATUS_NO_MANIFEST_SVC;
                 postDirect(appCtx, title, compact, big, sub, charging, accentArgb);
             } else {
                 sStatusCode = STATUS_STARTING;
             }
         } catch (Throwable ignored) {
-            // Fallback for Android 12+ ForegroundServiceStartNotAllowedException in background
             sStatusCode = STATUS_START_BLOCKED;
             postDirect(appCtx, title, compact, big, sub, charging, accentArgb);
         }
@@ -133,6 +165,7 @@ public class PulseForegroundService extends Service {
     public static void stopServiceSafe(Context ctx) {
         sForegroundRunning = false;
         sStatusCode = STATUS_IDLE;
+        clearDedupeCache();
         PulseForegroundService inst = sInstance;
         if (inst != null) {
             try {
@@ -171,6 +204,10 @@ public class PulseForegroundService extends Service {
         postDirect(this, title, compact, big, sub, charging, accentArgb);
     }
 
+    private static boolean eq(String a, String b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
     private static void postDirect(
             Context ctx,
             String title,
@@ -181,12 +218,77 @@ public class PulseForegroundService extends Service {
             int accentArgb
     ) {
         if (ctx == null) return;
+        if (eq(title, sLastTitle)
+                && eq(compact, sLastCompact)
+                && eq(big, sLastBig)
+                && eq(sub, sLastSub)
+                && charging == sLastCharging
+                && accentArgb == sLastAccent) {
+            return;
+        }
         try {
             NotificationManager nm = getNotifManager(ctx);
             if (nm == null) return;
             Notification notif = buildNotification(ctx, title, compact, big, sub, charging, accentArgb);
             nm.notify(NOTIF_ID, notif);
+            sLastTitle = title;
+            sLastCompact = compact;
+            sLastBig = big;
+            sLastSub = sub;
+            sLastCharging = charging;
+            sLastAccent = accentArgb;
         } catch (Throwable ignored) {
+        }
+    }
+
+    private void registerStateReceiverSafe() {
+        if (mStateReceiver != null) return;
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                sScreenOn = pm.isInteractive();
+            }
+        } catch (Throwable ignored) {
+        }
+
+        mStateReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    sScreenOn = true;
+                    safeWakeNative();
+                } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    sScreenOn = false;
+                    safeWakeNative();
+                } else if (Intent.ACTION_POWER_CONNECTED.equals(action)
+                        || Intent.ACTION_POWER_DISCONNECTED.equals(action)) {
+                    safeWakeNative();
+                }
+            }
+        };
+
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_POWER_CONNECTED);
+        filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                // RECEIVER_NOT_EXPORTED = 4 (reflection keeps compatibility with older android.jar)
+                Method m = Context.class.getMethod(
+                        "registerReceiver", BroadcastReceiver.class, IntentFilter.class, int.class);
+                m.invoke(this, mStateReceiver, filter, 4);
+            } else {
+                registerReceiver(mStateReceiver, filter);
+            }
+        } catch (Throwable t) {
+            try {
+                registerReceiver(mStateReceiver, filter);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -195,7 +297,9 @@ public class PulseForegroundService extends Service {
         super.onCreate();
         sInstance = this;
         sChannelCreated = false;
+        clearDedupeCache();
         ensureChannel(this);
+        registerStateReceiverSafe();
     }
 
     @Override
@@ -203,6 +307,7 @@ public class PulseForegroundService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             sForegroundRunning = false;
             sStatusCode = STATUS_IDLE;
+            clearDedupeCache();
             try {
                 stopForeground(true);
             } catch (Throwable ignored) {
@@ -231,6 +336,12 @@ public class PulseForegroundService extends Service {
             }
             sForegroundRunning = true;
             sStatusCode = STATUS_ACTIVE;
+            sLastTitle = title;
+            sLastCompact = compact;
+            sLastBig = big;
+            sLastSub = sub;
+            sLastCharging = charging;
+            sLastAccent = accent;
         } catch (Throwable ignored) {
             try {
                 startForeground(NOTIF_ID, notif);
@@ -242,12 +353,20 @@ public class PulseForegroundService extends Service {
                 postDirect(this, title, compact, big, sub, charging, accent);
             }
         }
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     @Override
     public void onDestroy() {
         sForegroundRunning = false;
+        clearDedupeCache();
+        if (mStateReceiver != null) {
+            try {
+                unregisterReceiver(mStateReceiver);
+            } catch (Throwable ignored) {
+            }
+            mStateReceiver = null;
+        }
         if (sInstance == this) {
             sInstance = null;
         }
