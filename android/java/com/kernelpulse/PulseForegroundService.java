@@ -36,11 +36,49 @@ public class PulseForegroundService extends Service {
     private static volatile boolean sForegroundRunning = false;
     private static volatile int sStatusCode = STATUS_IDLE;
 
+    // Cached system handles for low-overhead 1 Hz real-time updates
+    private static volatile NotificationManager sNotifManager;
+    private static volatile PendingIntent sContentIntent;
+    private static volatile boolean sChannelCreated = false;
+
     public static int getStatusCode() {
         if (sInstance != null && sForegroundRunning) {
             return STATUS_ACTIVE;
         }
         return sStatusCode;
+    }
+
+    private static NotificationManager getNotifManager(Context ctx) {
+        NotificationManager nm = sNotifManager;
+        if (nm != null) return nm;
+        if (ctx == null) return null;
+        Context appCtx = ctx.getApplicationContext();
+        if (appCtx == null) appCtx = ctx;
+        nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) {
+            sNotifManager = nm;
+        }
+        return nm;
+    }
+
+    private static PendingIntent getContentIntent(Context ctx) {
+        PendingIntent pi = sContentIntent;
+        if (pi != null) return pi;
+        if (ctx == null) return null;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            Intent launch = appCtx.getPackageManager().getLaunchIntentForPackage(appCtx.getPackageName());
+            if (launch != null) {
+                int piFlags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                        ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
+                        : PendingIntent.FLAG_UPDATE_CURRENT;
+                pi = PendingIntent.getActivity(appCtx, 0, launch, piFlags);
+                sContentIntent = pi;
+            }
+        } catch (Throwable ignored) {
+        }
+        return pi;
     }
 
     public static void startOrUpdate(
@@ -107,7 +145,7 @@ public class PulseForegroundService extends Service {
             Context appCtx = ctx.getApplicationContext();
             if (appCtx == null) appCtx = ctx;
             try {
-                NotificationManager nm = (NotificationManager) appCtx.getSystemService(Context.NOTIFICATION_SERVICE);
+                NotificationManager nm = getNotifManager(appCtx);
                 if (nm != null) {
                     nm.cancel(NOTIF_ID);
                 }
@@ -144,7 +182,7 @@ public class PulseForegroundService extends Service {
     ) {
         if (ctx == null) return;
         try {
-            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = getNotifManager(ctx);
             if (nm == null) return;
             Notification notif = buildNotification(ctx, title, compact, big, sub, charging, accentArgb);
             nm.notify(NOTIF_ID, notif);
@@ -156,6 +194,7 @@ public class PulseForegroundService extends Service {
     public void onCreate() {
         super.onCreate();
         sInstance = this;
+        sChannelCreated = false;
         ensureChannel(this);
     }
 
@@ -221,8 +260,8 @@ public class PulseForegroundService extends Service {
     }
 
     private static void ensureChannel(Context ctx) {
-        if (ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (sChannelCreated || ctx == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager nm = getNotifManager(ctx);
         if (nm == null) return;
         NotificationChannel ch = new NotificationChannel(
                 CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW);
@@ -233,6 +272,7 @@ public class PulseForegroundService extends Service {
         ch.setShowBadge(false);
         ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
         nm.createNotificationChannel(ch);
+        sChannelCreated = true;
     }
 
     private static Notification buildNotification(
@@ -270,12 +310,8 @@ public class PulseForegroundService extends Service {
             b.setColor(accentArgb);
         }
 
-        Intent launch = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
-        if (launch != null) {
-            int piFlags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
-                    ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
-                    : PendingIntent.FLAG_UPDATE_CURRENT;
-            PendingIntent pi = PendingIntent.getActivity(ctx, 0, launch, piFlags);
+        PendingIntent pi = getContentIntent(ctx);
+        if (pi != null) {
             b.setContentIntent(pi);
         }
         return b.build();
@@ -284,7 +320,7 @@ public class PulseForegroundService extends Service {
     public static boolean isActive(Context ctx) {
         if (ctx == null) return false;
         try {
-            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+            NotificationManager nm = getNotifManager(ctx);
             if (nm == null) return false;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 android.service.notification.StatusBarNotification[] list = nm.getActiveNotifications();
